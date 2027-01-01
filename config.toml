@@ -1,0 +1,107 @@
+# Cinder v1.1.0 — Local-Only Terminal AI Cockpit
+# Strictly local by default. With strict_localhost = true, non-loopback hosts are refused.
+
+# Active runner backend: "ollama" or "llamacpp"
+runner = "ollama"
+
+# Native local endpoints (NO OpenAI /v1/chat/completions)
+ollama_url = "http://127.0.0.1:11434"
+llamacpp_url = "http://127.0.0.1:8080"
+
+# Refuse non-loopback hosts (set false only if you intentionally use a LAN runner)
+strict_localhost = true
+
+# Default model name (leave empty to auto-select the first installed model)
+default_model = ""
+
+# Theme presets:
+#   "catppuccin-mocha" | "tokyo-night" | "gruvbox" | "kanagawa" | "transparent"
+theme = "catppuccin-mocha"
+
+# Border style for all panes & modals:
+#   "rounded" | "plain" | "double" | "thick"
+border_style = "rounded"
+
+# Enable smooth mouse wheel scrolling and click-to-focus/attach
+mouse_enabled = true
+
+# Reasoning & sampling defaults
+think_enabled = true
+num_ctx = 8192
+temperature = 0.7
+# top_p = 0.9
+
+# Max tokens to predict on native llama.cpp /completion (-1 = unlimited)
+llamacpp_n_predict = 2048
+
+# Ollama keep_alive duration sent on /api/chat (e.g. "5m", "15m", "0", "-1")
+keep_alive = "5m"
+
+# Poll interval (seconds) for GET /api/ps, reconnect health, and stale-file checks
+ps_poll_secs = 5
+
+# Number of recent messages kept verbatim when running /compact
+compact_keep_recent = 4
+
+# Workspace reading & safe edit mode defaults
+default_mode = "chat"   # "chat" | "read" | "edit"
+max_file_kb = 256       # Skip workspace files larger than this limit
+
+# Project memory (.cinder/memory.md) byte cap injected into system prompt
+memory_max_bytes = 8192
+
+# Persistent edit checkpoints kept per workspace (~/.local/share/cinder/checkpoints/<hash>/)
+checkpoint_max_count = 30
+
+# Optional active system prompt (override at runtime with /system or /preset)
+# system_prompt = "You are a concise, accurate systems engineering assistant."
+
+# Saved system prompt presets used by /preset <name>, profiles, and Ctrl+K palette
+[system_presets]
+concise = "Be direct, concise, and technically precise. Skip filler."
+coder = "You are a senior Rust and Linux systems engineer. Prefer minimal, idiomatic, compiling code."
+debugger = "Diagnose root causes systematically. Quote exact lines and provide minimal verified fixes."
+architect = "Think through trade-offs, memory footprint, and clean module boundaries before proposing code."
+
+# Optional model profiles auto-applied on model switch (override with /profile <name>)
+# [profiles.coder]
+# match = "*coder*"
+# num_ctx = 16384
+# temperature = 0.2
+# top_p = 0.9
+# think = false
+# keep_alive = "10m"
+# system_preset = "coder"
+#
+# [profiles.reasoning]
+# match = "qwen3*"
+# num_ctx = 8192
+# temperature = 0.6
+# think = true
+# system_preset = "architect"
+
+# Configurable keybindings (apply live with /reload)
+[keybindings]
+palette = "ctrl+k"
+runner_switcher = "ctrl+r"
+model_picker = "ctrl+m"
+history = "ctrl+h"
+code_picker = "ctrl+y"
+sidebar = "ctrl+b"
+diff_preview = "ctrl+d"
+toggle_drawer = "ctrl+t"
+focus_chat = "ctrl+j"
+help = "?"
+
+# Optional custom hex color overrides on top of the selected theme preset (#rrggbb)
+[theme_overrides]
+# accent = "#89b4fa"
+# accent_alt = "#cba6f7"
+# border = "#45475a"
+# border_active = "#89b4fa"
+# fg = "#cdd6f4"
+# bg = "#1e1e2e"
+# code_bg = "#181825"
+# success = "#a6e3a1"
+# warn = "#f9e2af"
+# error = "#f38ba8"

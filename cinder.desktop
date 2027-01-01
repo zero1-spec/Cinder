@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cinder
+Comment=Local-only terminal AI cockpit (Ollama & llama.cpp)
+Exec=cinder
+Terminal=true
+Categories=Development;Utility;ConsoleOnly;
+Keywords=ai;ollama;llamacpp;tui;terminal;coding;

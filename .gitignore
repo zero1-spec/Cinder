@@ -1,0 +1,11 @@
+/target
+*.log
+*.bak
+*.orig
+.DS_Store
+.env
+.env.*
+.cinder-rm-*
+cinder-*.tar.gz
+cinder-*.sha256
+pkg/

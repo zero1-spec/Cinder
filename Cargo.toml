@@ -1,0 +1,39 @@
+[package]
+name = "cinder"
+version = "1.1.0"
+edition = "2021"
+description = "Ultra-fast local-only terminal AI cockpit with safe diff-edit workspace mode"
+license = "MIT"
+
+[[bin]]
+name = "cinder"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+pulldown-cmark = "0.12"
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+unicode-width = "0.2"
+dirs = "5"
+async-trait = "0.1"
+anyhow = "1"
+url = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+ignore = "0.4"
+similar = "2.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
