@@ -740,9 +740,7 @@ fn render_chat_viewport(frame: &mut Frame, area: Rect, app: &mut App) {
     app.last_max_scroll = max_scroll;
     app.last_viewport_height = height;
 
-    if app.auto_follow {
-        app.scroll_offset = max_scroll;
-    } else if app.scroll_offset > max_scroll {
+    if app.auto_follow || app.scroll_offset > max_scroll {
         app.scroll_offset = max_scroll;
     }
 

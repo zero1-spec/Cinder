@@ -38,7 +38,10 @@ impl MarkdownRenderer {
 
     pub fn render(&self, input: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let max_w = width.max(20);
-        let normalized = ensure_balanced_fences(input);
+        // Model output is untrusted: strip terminal control sequences before
+        // it reaches ratatui Span/Line rendering (covers code fences too).
+        let sanitized = strip_terminal_controls(input);
+        let normalized = ensure_balanced_fences(&sanitized);
 
         let mut opts = Options::empty();
         opts.insert(Options::ENABLE_TABLES);
@@ -608,7 +611,129 @@ fn wrap_styled_chunks(
     lines
 }
 
+/// Strips unsafe terminal control sequences from untrusted text.
+///
+/// Removes ANSI escape sequences (7-bit CSI/OSC/DCS and the common two-byte
+/// ESC forms, plus 8-bit C1 introducers) and C0/C1 control characters while
+/// preserving ordinary printable Unicode text, `\n`, and `\t`. This stops
+/// model output, thinking blocks, or echoed file contents from moving the
+/// cursor, changing colors, or overwriting the TUI through raw escape bytes.
+pub fn strip_terminal_controls(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < n {
+        let c = chars[i];
+
+        if c == '\u{1b}' {
+            let introducer = chars.get(i + 1).copied();
+            match introducer {
+                Some('[') => {
+                    // CSI: ESC [ then parameter/intermediate bytes, final 0x40..=0x7E.
+                    i += 2;
+                    while i < n {
+                        let code = chars[i] as u32;
+                        i += 1;
+                        if (0x40..=0x7E).contains(&code) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(']') => {
+                    // OSC: terminated by BEL or ST (ESC \).
+                    i += 2;
+                    while i < n {
+                        let d = chars[i];
+                        if d == '\u{7}' {
+                            i += 1;
+                            break;
+                        }
+                        if d == '\u{1b}' && chars.get(i + 1) == Some(&'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                Some('P') | Some('X') | Some('^') | Some('_') => {
+                    // DCS/SOS/PM/APC string sequence terminated by ST.
+                    i += 2;
+                    while i < n {
+                        let d = chars[i];
+                        if d == '\u{1b}' && chars.get(i + 1) == Some(&'\\') {
+                            i += 2;
+                            break;
+                        }
+                        if d == '\u{9c}' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {
+                    // Generic ESC sequence: ESC, optional intermediates
+                    // (0x20..=0x2F), then a final byte (0x30..=0x7E).
+                    i += 1; // consume ESC
+                    while i < n && (0x20..=0x2F).contains(&(chars[i] as u32)) {
+                        i += 1;
+                    }
+                    if i < n && (0x30..=0x7E).contains(&(chars[i] as u32)) {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 8-bit C1 CSI (U+009B): parameters/intermediates then a final byte.
+        if c == '\u{9b}' {
+            i += 1;
+            while i < n {
+                let code = chars[i] as u32;
+                i += 1;
+                if (0x40..=0x7E).contains(&code) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 8-bit C1 OSC (U+009D), terminated by ST (U+009C) or BEL.
+        if c == '\u{9d}' {
+            i += 1;
+            while i < n {
+                let d = chars[i];
+                i += 1;
+                if d == '\u{9c}' || d == '\u{7}' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if c == '\n' || c == '\t' {
+            out.push(c);
+        } else if c.is_control() {
+            // Drop remaining C0 (e.g. \r, NUL, BEL) and C1 control chars.
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+
+    out
+}
+
 pub fn wrap_plain_text(text: &str, max_w: usize) -> Vec<String> {
+    // Thinking blocks and plain user/system lines share this wrapper, so
+    // sanitize here as well; stripping is idempotent for already-clean text.
+    let text = strip_terminal_controls(text);
     let limit = max_w.max(8);
     let mut out = Vec::new();
     for raw_line in text.lines() {
@@ -891,5 +1016,43 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].language, "rust");
         assert!(blocks[0].code.contains("fn main()"));
+    }
+
+    #[test]
+    fn strips_ansi_and_control_sequences_but_keeps_text_and_unicode() {
+        let raw = "hello \u{1b}[31mred\u{1b}[0m world\u{7}!\n\tline\u{1b}]0;title\u{7}ok 你好 🚀";
+        let clean = strip_terminal_controls(raw);
+        assert_eq!(clean, "hello red world!\n\tlineok 你好 🚀");
+        assert!(!clean.contains('\u{1b}'));
+        assert!(!clean.contains('\u{7}'));
+        assert!(!clean.contains("[31m"));
+
+        // Cursor movement, erase and private-mode CSI sequences vanish whole.
+        let moved = "a\u{1b}[2Jb\u{1b}[Hc\u{1b}[?25l";
+        assert_eq!(strip_terminal_controls(moved), "abc");
+
+        // OSC terminated by ST (ESC \\) and generic two-byte ESC sequences.
+        let osc_st = "\u{1b}]52;c;AAAA\u{1b}\\after";
+        assert_eq!(strip_terminal_controls(osc_st), "after");
+        assert_eq!(strip_terminal_controls("x\u{1b}(By"), "xy");
+
+        // CR is an unsafe C0 byte and is removed; LF/TAB are preserved.
+        assert_eq!(strip_terminal_controls("a\r\nb\tc"), "a\nb\tc");
+
+        // Plain printable text, including Unicode and emoji, is unchanged.
+        let plain = "normal → arrows, émojis 🎉, and 中文";
+        assert_eq!(strip_terminal_controls(plain), plain);
+
+        // The markdown renderer never emits raw ESC bytes into its lines.
+        let rendered = MarkdownRenderer::new().render(
+            "```rust\nlet x = 1;\u{1b}[31m\n```",
+            40,
+            &crate::theme::Theme::catppuccin_mocha(),
+        );
+        for line in &rendered {
+            for span in &line.spans {
+                assert!(!span.content.contains('\u{1b}'));
+            }
+        }
     }
 }

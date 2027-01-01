@@ -141,6 +141,7 @@ pub fn render_command_palette_modal(
     frame.render_stateful_widget(list, chunks[1], &mut state);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_runner_switcher_modal(
     frame: &mut Frame,
     area: Rect,
@@ -459,7 +460,7 @@ pub fn render_model_picker(
                 let meta = format!(
                     "  {}  {}  {}",
                     if m.parameter_size.is_empty() { "—" } else { &m.parameter_size },
-                    &m.quantization,
+                    m.quantization,
                     if m.disk_size > 0 { format_bytes(m.disk_size) } else { String::new() }
                 );
                 ListItem::new(Line::from(vec![
@@ -1367,6 +1368,7 @@ pub fn render_checkpoints_modal(
     frame.render_stateful_widget(list, popup, &mut state);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_rollback_modal(
     frame: &mut Frame,
     area: Rect,
@@ -1533,6 +1535,7 @@ pub fn render_confirm_memory_init_modal(frame: &mut Frame, area: Rect, btype: Bo
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_suggest_files_modal(
     frame: &mut Frame,
     area: Rect,

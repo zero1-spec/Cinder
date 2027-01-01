@@ -175,20 +175,27 @@ impl OllamaAdapter {
                         None => {
                             if !line_buf.is_empty() {
                                 let trimmed = String::from_utf8_lossy(&line_buf).trim().to_string();
-                                if !trimmed.is_empty() {
-                                    if apply_bench_ndjson_line(&trimmed, &start, &mut saw_first_token, &mut res) {
-                                        if res.error.is_none() {
-                                            if let Ok(running) = self.list_running().await {
-                                                if let Some(rm) = running.iter().find(|r| r.name == model) {
-                                                    res.vram_bytes = rm.size_vram;
-                                                    res.total_bytes = rm.size;
-                                                    res.gpu_pct = rm.gpu_percent();
-                                                    res.is_split = rm.is_split();
-                                                }
+                                if !trimmed.is_empty()
+                                    && apply_bench_ndjson_line(
+                                        &trimmed,
+                                        &start,
+                                        &mut saw_first_token,
+                                        &mut res,
+                                    )
+                                {
+                                    if res.error.is_none() {
+                                        if let Ok(running) = self.list_running().await {
+                                            if let Some(rm) =
+                                                running.iter().find(|r| r.name == model)
+                                            {
+                                                res.vram_bytes = rm.size_vram;
+                                                res.total_bytes = rm.size;
+                                                res.gpu_pct = rm.gpu_percent();
+                                                res.is_split = rm.is_split();
                                             }
                                         }
-                                        return res;
                                     }
+                                    return res;
                                 }
                             }
                             break;

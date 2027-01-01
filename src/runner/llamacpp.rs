@@ -154,7 +154,7 @@ impl SseEventParser {
     fn finish(&mut self) -> Result<Vec<String>> {
         let mut events = Vec::new();
         if !self.buf.is_empty() {
-            let raw: Vec<u8> = self.buf.drain(..).collect();
+            let raw: Vec<u8> = std::mem::take(&mut self.buf);
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches('\n').trim_end_matches('\r');
             self.process_line(line, &mut events)?;

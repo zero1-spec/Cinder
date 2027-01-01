@@ -633,8 +633,10 @@ mod tests {
 
     #[test]
     fn border_style_normalizes_safely() {
-        let mut cfg = Config::default();
-        cfg.border_style = "invalid".to_string();
+        let mut cfg = Config {
+            border_style: "invalid".to_string(),
+            ..Config::default()
+        };
         cfg.normalize();
         assert_eq!(cfg.border_style, "rounded");
         assert_eq!(cfg.border_type(), BorderType::Rounded);

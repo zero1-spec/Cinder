@@ -662,7 +662,7 @@ impl App {
             })
             .collect();
         if !self.palette_query.trim().is_empty() {
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         }
         scored.into_iter().map(|(_, it)| it).collect()
     }
@@ -2357,9 +2357,7 @@ impl App {
                         }
                     }
                 } else {
-                    for flag in &mut self.suggest_selected {
-                        *flag = false;
-                    }
+                    self.suggest_selected.fill(false);
                 }
             }
             KeyCode::Enter => {
@@ -4640,6 +4638,9 @@ fn lang_to_ext(lang: &str) -> &'static str {
     }
 }
 
+// Small path helpers live below the test module; moving them is pure churn,
+// so suppress the ordering lint for this module.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;

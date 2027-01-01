@@ -1495,9 +1495,13 @@ fn line_secret_kind(line: &str) -> Option<&'static str> {
     for (prefix, label, min_len) in [
         ("ghp_", "GitHub token", 20),
         ("gho_", "GitHub OAuth token", 20),
+        ("ghu_", "GitHub user token", 20),
+        ("ghs_", "GitHub server token", 20),
+        ("ghr_", "GitHub refresh token", 20),
         ("github_pat_", "GitHub PAT", 24),
         ("xoxb-", "Slack bot token", 20),
         ("xoxp-", "Slack user token", 20),
+        ("xapp-", "Slack app token", 24),
         ("AIza", "API key pattern", 28),
         ("sk-", "secret key pattern", 24),
         ("sq0atp-", "Square token", 20),
@@ -1505,6 +1509,17 @@ fn line_secret_kind(line: &str) -> Option<&'static str> {
         if has_prefixed_token(trimmed, prefix, min_len) {
             return Some(label);
         }
+    }
+    // Compact-body tokens: strict alphanumeric runs avoid matching
+    // identifiers such as `npm_config_*` or hyphenated `pypi-*` package names.
+    if has_compact_token(trimmed, "npm_", 30) {
+        return Some("npm token");
+    }
+    if has_pypi_token(trimmed) {
+        return Some("PyPI token");
+    }
+    if find_discord_token(trimmed).is_some() {
+        return Some("Discord token");
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some((k, v)) = lower.split_once('=').or_else(|| lower.split_once(':')) {
@@ -1545,6 +1560,129 @@ fn has_prefixed_token(line: &str, prefix: &str, min_len: usize) -> bool {
         rest = &rest[pos + prefix.len()..];
     }
     false
+}
+
+/// Like [`has_prefixed_token`], but the body immediately after `prefix` must
+/// be a long run of ASCII alphanumerics (no `_`/`-` separators). This keeps
+/// `npm_config_*` variables and `pypi-some-package` names from matching.
+fn has_compact_token(line: &str, prefix: &str, min_body: usize) -> bool {
+    let mut rest = line;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let body_len = after.chars().take_while(char::is_ascii_alphanumeric).count();
+        if body_len >= min_body {
+            return true;
+        }
+        rest = &rest[pos + prefix.len()..];
+    }
+    false
+}
+
+/// Detects a PyPI API token (`pypi-` + a long base64 body).
+///
+/// The body is long, mixed-case and digit-bearing, unlike lowercase
+/// hyphenated package names such as `pypi-some-package`, which keeps false
+/// positives out of ordinary dependency lines.
+fn has_pypi_token(line: &str) -> bool {
+    let prefix = "pypi-";
+    let mut rest = line;
+    while let Some(pos) = rest.find(prefix) {
+        let body = &rest[pos + prefix.len()..];
+        let run: String = body
+            .chars()
+            .take_while(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')
+            })
+            .collect();
+        if run.len() >= 50
+            && run.chars().any(|c| c.is_ascii_uppercase())
+            && run.chars().any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        rest = &rest[pos + prefix.len()..];
+    }
+    false
+}
+
+/// Finds a Discord token in a line by splitting on common assignment, quote
+/// and punctuation delimiters.
+fn find_discord_token(line: &str) -> Option<&str> {
+    line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '='
+                    | ':'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+            )
+    })
+    .find(|candidate| looks_like_discord_token(candidate))
+}
+
+/// Discord tokens are `id_base64url.timestamp_base64url.signature_base64url`;
+/// the first segment decodes to the numeric snowflake user id. Requiring the
+/// decoded id to be digits rejects structurally similar JWTs.
+fn looks_like_discord_token(candidate: &str) -> bool {
+    let parts: Vec<&str> = candidate.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let (id_b64, ts_b64, sig) = (parts[0], parts[1], parts[2]);
+    if id_b64.len() < 15 || ts_b64.len() < 4 || sig.len() < 20 {
+        return false;
+    }
+    let base64url_char =
+        |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().all(base64url_char))
+    {
+        return false;
+    }
+    match decode_base64url(id_b64) {
+        Some(id) if !id.is_empty() => id.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// Minimal unpadded base64url decoder used to validate token structure.
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    fn sextet(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut accum = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::new();
+    for &b in input.as_bytes() {
+        accum = (accum << 6) | sextet(b)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accum >> bits) as u8);
+            accum &= (1u32 << bits).saturating_sub(1);
+        }
+    }
+    Some(out)
 }
 
 pub fn detect_secret_patterns(content: &str) -> Vec<SecretFinding> {
@@ -1860,6 +1998,56 @@ mod tests {
         assert_eq!(count, 2);
         assert!(!redacted.contains("json-secret-value-123"));
         assert!(!redacted.contains("yaml-secret-value-123"));
+    }
+
+    #[test]
+    fn detects_modern_token_formats_without_flagging_normal_code() {
+        // Slack app-level token (xoxb/xoxp already covered by the prefix table).
+        let slack = "SLACK_APP_TOKEN=xapp-1-A0123456789-abcdef0123456789ABCDEFghij";
+        assert_eq!(line_secret_kind(slack), Some("Slack app token"));
+
+        // npm granular access token: npm_ followed by a compact alnum body.
+        let npm = format!("//registry.npmjs.org/:_authToken=npm_{}", "a".repeat(36));
+        assert_eq!(line_secret_kind(&npm), Some("npm token"));
+
+        // PyPI token: pypi- followed by a long compact base64-ish body.
+        let pypi = format!("password = pypi-{}", "AgEIcHlwaS5vcmc".repeat(6));
+        assert_eq!(line_secret_kind(&pypi), Some("PyPI token"));
+
+        // Discord token: first segment is base64url of the numeric snowflake.
+        let discord = format!(
+            "DISCORD_TOKEN=\"MTIzNDU2Nzg5MDEyMzQ1Njc4.AbCdEf123456_abcdef.{}\"",
+            "Z".repeat(27)
+        );
+        assert_eq!(line_secret_kind(&discord), Some("Discord token"));
+        let findings = detect_secret_patterns(&discord);
+        assert!(findings.iter().any(|f| f.kind == "Discord token"));
+        let (redacted, count) = redact_secrets(&discord);
+        assert!(count >= 1);
+        assert!(!redacted.contains("MTIzNDU2Nzg5MDEyMzQ1Njc4"));
+
+        // Modern GitHub token prefixes.
+        assert_eq!(
+            line_secret_kind(&format!("GITHUB_TOKEN=ghu_{}", "a".repeat(36))),
+            Some("GitHub user token")
+        );
+
+        // --- Benign lines must never be flagged ---
+        let benign = [
+            "let npm_config_cache = \"/tmp/cache\";",
+            "pip install pypi-simple",
+            "version = \"1.2.3\"",
+            "const jwt = \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\";",
+            "Slack tokens look like xoxb-... in the docs",
+            "obj.method().field",
+            "DISCORD_EPOCH = 1420070400000;",
+            "see https://pypi.org/project/requests/",
+            "npm install --save-dev typescript",
+            "pypi-some-very-long-lowercase-package-name-for-indexing",
+        ];
+        for line in benign {
+            assert_eq!(line_secret_kind(line), None, "false positive on: {line}");
+        }
     }
 
     #[test]
