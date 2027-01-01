@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{ActiveModal, App, ChatEntry, EntryRole, FocusPane, HistorySubMode};
 use crate::edits::WorkMode;
@@ -29,6 +29,11 @@ use crate::workspace::GitStatus;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Minimum composer box height including its top/bottom borders.
+const COMPOSER_MIN_HEIGHT: u16 = 3;
+/// Maximum composer box height including borders (leaves 6 text rows).
+const COMPOSER_MAX_HEIGHT: u16 = 8;
+
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let theme = app.theme.clone();
@@ -46,8 +51,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         || !app.undo_stack.is_empty()
         || matches!(app.mode, WorkMode::Edit);
 
-    let composer_lines = app.input.lines().count().max(1);
-    let composer_h = (composer_lines as u16 + 2).clamp(3, 8);
+    // Height must account for soft-wrapped visual rows, not just explicit '\n'.
+    let composer_h = composer_desired_height(&app.input, area.width);
 
     let mut constraints = vec![Constraint::Length(1)];
     if show_remote_warn {
@@ -884,6 +889,83 @@ fn render_entry(
     }
 }
 
+/// Soft-wrapped composer rows plus the exact caret position in visual cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComposerLayout {
+    /// Visual rows after wrapping. Explicit `\n` characters start a new row.
+    rows: Vec<String>,
+    /// Absolute row (0-based, across all wrapped rows) holding the caret.
+    caret_row: usize,
+    /// Display column (0-based) of the caret within [`Self::caret_row`].
+    caret_col: usize,
+}
+
+impl ComposerLayout {
+    /// Wraps `input` so every returned row fits within `width` terminal cells.
+    ///
+    /// Wrapping is character based, which keeps the mapping between the input
+    /// string and visual cells exact for multi-line text, wide CJK glyphs and
+    /// zero-width combining marks. The caret is a 1-cell marker appended after
+    /// the final character; when the last text row is already full the caret is
+    /// placed on its own row instead of overflowing the box.
+    fn new(input: &str, width: usize) -> Self {
+        let width = width.max(1);
+        let mut rows: Vec<String> = Vec::new();
+
+        for explicit_line in input.split('\n') {
+            let mut row = String::new();
+            let mut row_width = 0usize;
+            for ch in explicit_line.chars() {
+                let ch_width = ch.width().unwrap_or(0);
+                if row_width > 0 && row_width.saturating_add(ch_width) > width {
+                    rows.push(std::mem::take(&mut row));
+                    row_width = 0;
+                }
+                row.push(ch);
+                row_width = row_width.saturating_add(ch_width);
+            }
+            // Pushing unconditionally preserves blank lines and a trailing
+            // empty line produced by a final '\n'.
+            rows.push(row);
+        }
+
+        let last_row = rows.len().saturating_sub(1);
+        let last_width = rows[last_row].width();
+        let (caret_row, caret_col) = if last_width.saturating_add(1) <= width {
+            (last_row, last_width)
+        } else {
+            rows.push(String::new());
+            (last_row + 1, 0)
+        };
+
+        Self {
+            rows,
+            caret_row,
+            caret_col,
+        }
+    }
+
+    /// Outer box height (including both borders) needed for every row.
+    fn desired_height(&self) -> u16 {
+        (self.rows.len() as u16 + 2).clamp(COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT)
+    }
+
+    /// First absolute row shown in a viewport of `inner_height` text rows.
+    ///
+    /// The composer is append-only and the caret always sits at the end, so the
+    /// viewport follows the bottom and only scrolls once content is taller than
+    /// the box.
+    fn scroll_top(&self, inner_height: usize) -> usize {
+        self.rows.len().saturating_sub(inner_height.max(1))
+    }
+}
+
+/// Height of the composer box for the current input and full frame width.
+fn composer_desired_height(input: &str, area_width: u16) -> u16 {
+    let inner_width = area_width.saturating_sub(2).max(1) as usize;
+    ComposerLayout::new(input, inner_width).desired_height()
+}
+
 fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let border_color = if app.is_generating {
@@ -913,25 +995,190 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().bg(theme.bg)
         });
 
-    let para = if app.input.is_empty() {
-        Paragraph::new(Line::from(Span::styled(
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let cursor_active = matches!(app.focus, FocusPane::Composer)
+        && matches!(app.modal, ActiveModal::None);
+    render_composer_body(frame, inner, &app.input, theme, cursor_active);
+}
+
+/// Renders the composer text inside the block's inner rect and syncs the
+/// terminal cursor to the wrapped caret cell when `cursor_active` is set.
+fn render_composer_body(
+    frame: &mut Frame,
+    inner: Rect,
+    input: &str,
+    theme: &crate::theme::Theme,
+    cursor_active: bool,
+) {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if input.is_empty() {
+        let placeholder = Paragraph::new(Line::from(Span::styled(
             "Ask your local model… reference @file or run /help",
             Style::default().fg(theme.muted),
         )))
-        .block(block)
-    } else {
-        let mut lines: Vec<Line> = app
-            .input
-            .split('\n')
-            .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(theme.fg))))
-            .collect();
-        if let Some(last) = lines.last_mut() {
-            last.spans.push(Span::styled("▏", Style::default().fg(theme.accent)));
+        .wrap(Wrap { trim: false });
+        frame.render_widget(placeholder, inner);
+        if cursor_active {
+            frame.set_cursor_position((inner.x, inner.y));
         }
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false })
-    };
+        return;
+    }
 
-    frame.render_widget(para, area);
+    let layout = ComposerLayout::new(input, inner.width as usize);
+    let visible_rows = inner.height as usize;
+    let scroll_top = layout.scroll_top(visible_rows);
+    let window_end = (scroll_top + visible_rows).min(layout.rows.len());
+
+    let mut lines: Vec<Line> = Vec::with_capacity(window_end - scroll_top);
+    for abs_row in scroll_top..window_end {
+        let mut spans = vec![Span::styled(
+            layout.rows[abs_row].clone(),
+            Style::default().fg(theme.fg),
+        )];
+        if abs_row == layout.caret_row {
+            spans.push(Span::styled("▏", Style::default().fg(theme.accent)));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    // Rows are pre-wrapped to fit `inner.width`; Wrap stays enabled as a safety
+    // net and to preserve the soft-wrap contract.
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
+
+    if cursor_active {
+        let caret_screen_row = layout.caret_row.saturating_sub(scroll_top);
+        if caret_screen_row < visible_rows {
+            let cursor_x = inner.x.saturating_add(layout.caret_col as u16);
+            let cursor_y = inner.y.saturating_add(caret_screen_row as u16);
+            let max_x = inner.x.saturating_add(inner.width);
+            let max_y = inner.y.saturating_add(inner.height);
+            if cursor_x < max_x && cursor_y < max_y {
+                frame.set_cursor_position((cursor_x, cursor_y));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use ratatui::backend::{Backend, TestBackend};
+    use ratatui::Terminal;
+
+    #[test]
+    fn long_single_line_wraps_and_box_height_grows() {
+        let layout = ComposerLayout::new(&"a".repeat(50), 20);
+        assert_eq!(layout.rows.len(), 3);
+        assert!(layout.rows.iter().all(|row| row.width() <= 20));
+        assert_eq!(layout.rows, vec!["a".repeat(20), "a".repeat(20), "a".repeat(10)]);
+        assert_eq!(layout.caret_row, 2);
+        assert_eq!(layout.caret_col, 10);
+        assert_eq!(layout.desired_height(), 5);
+
+        // Height is capped at 8 rows including borders.
+        let huge = ComposerLayout::new(&"x".repeat(500), 20);
+        assert_eq!(huge.desired_height(), COMPOSER_MAX_HEIGHT);
+
+        // Empty input is a single row and keeps the minimum 3-line box.
+        let empty = ComposerLayout::new("", 20);
+        assert_eq!(empty.rows, vec![String::new()]);
+        assert_eq!((empty.caret_row, empty.caret_col), (0, 0));
+        assert_eq!(empty.desired_height(), COMPOSER_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn explicit_newlines_and_trailing_blank_line_are_preserved() {
+        let layout = ComposerLayout::new("ab\ncd\n", 10);
+        assert_eq!(layout.rows, vec!["ab", "cd", ""]);
+        assert_eq!((layout.caret_row, layout.caret_col), (2, 0));
+
+        let multiline = ComposerLayout::new("one\ntwo", 10);
+        assert_eq!(multiline.rows, vec!["one", "two"]);
+        assert_eq!((multiline.caret_row, multiline.caret_col), (1, 3));
+    }
+
+    #[test]
+    fn unicode_wide_glyphs_wrap_by_display_width() {
+        // Each CJK glyph occupies 2 cells; width 5 fits two per row.
+        let layout = ComposerLayout::new("你好世界", 5);
+        assert_eq!(layout.rows, vec!["你好", "世界"]);
+        assert_eq!((layout.caret_row, layout.caret_col), (1, 4));
+
+        // A completely full final row leaves no cell for the 1-cell caret,
+        // so the caret moves onto its own row.
+        let full = ComposerLayout::new("你好", 4);
+        assert_eq!(full.rows, vec!["你好", ""]);
+        assert_eq!((full.caret_row, full.caret_col), (1, 0));
+    }
+
+    #[test]
+    fn vertical_scroll_keeps_caret_visible_when_content_exceeds_box() {
+        // 95 chars at width 10 -> 10 rows (9 full + 5), caret on last row.
+        let layout = ComposerLayout::new(&"a".repeat(95), 10);
+        assert_eq!(layout.rows.len(), 10);
+        let scroll_top = layout.scroll_top(3);
+        assert_eq!(scroll_top, 7);
+        assert_eq!(layout.caret_row - scroll_top, 2);
+
+        // A full last row adds a caret-only row; scrolling still reveals it.
+        let full = ComposerLayout::new(&"a".repeat(100), 10);
+        assert_eq!(full.rows.len(), 11);
+        let top = full.scroll_top(3);
+        assert_eq!(top, 8);
+        assert_eq!(full.caret_row - top, 2);
+    }
+
+    #[test]
+    fn composer_body_wraps_text_and_syncs_terminal_cursor() {
+        let backend = TestBackend::new(24, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = crate::theme::Theme::catppuccin_mocha();
+
+        terminal
+            .draw(|frame| {
+                let inner = Rect::new(1, 1, 22, 4);
+                render_composer_body(
+                    frame,
+                    inner,
+                    "abcdefghijklmnopqrstuvwxyz",
+                    &theme,
+                    true,
+                );
+            })
+            .unwrap();
+
+        // 22 cells fit "abcdefghijklmnopqrstuv", leaving "wxyz" + caret on row 2.
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (5, 2));
+
+        let buffer = terminal.backend().buffer();
+        let first_row: String = (1..23).map(|x| buffer[(x, 1)].symbol().to_string()).collect();
+        assert_eq!(first_row, "abcdefghijklmnopqrstuv");
+        let second_row: String = (1..6).map(|x| buffer[(x, 2)].symbol().to_string()).collect();
+        assert_eq!(second_row, "wxyz▏");
+    }
+
+    #[test]
+    fn composer_body_cursor_tracks_multiline_input() {
+        let backend = TestBackend::new(20, 5);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = crate::theme::Theme::catppuccin_mocha();
+
+        terminal
+            .draw(|frame| {
+                let inner = Rect::new(1, 1, 10, 3);
+                render_composer_body(frame, inner, "ab\ncd", &theme, true);
+            })
+            .unwrap();
+
+        // Caret sits after "cd" on the second inner row: x = 1 + 2, y = 1 + 1.
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (3, 2));
+    }
 }
