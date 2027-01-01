@@ -352,22 +352,53 @@ impl HistoryStore {
         new_title: &str,
     ) -> Result<i64> {
         let (summary, msgs) = self.load_thread(source_thread_id)?;
-        let new_id = self.create_thread(
-            new_title,
-            &summary.model,
-            summary.system_prompt.as_deref(),
+        let tx = self.conn.unchecked_transaction()?;
+        let now = unix_now();
+        tx.execute(
+            "INSERT INTO threads (title, model, system_prompt, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                new_title,
+                summary.model,
+                summary.system_prompt,
+                now,
+                now
+            ],
         )?;
+        let new_id = tx.last_insert_rowid();
         if !summary.tags.is_empty() {
-            let _ = self.set_thread_tags(new_id, &summary.tags);
+            tx.execute(
+                "UPDATE threads SET tags = ?1 WHERE id = ?2",
+                params![summary.tags, new_id],
+            )?;
         }
         for msg in msgs {
-            self.append_message(new_id, &msg)?;
+            tx.execute(
+                "INSERT INTO messages (
+                    thread_id, role, content, thinking, model, thinking_elapsed_ms,
+                    eval_count, eval_duration_ns, prompt_eval_count, prompt_eval_duration_ns, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    new_id,
+                    msg.role,
+                    msg.content,
+                    msg.thinking,
+                    msg.model,
+                    msg.thinking_elapsed_ms as i64,
+                    msg.eval_count.map(|v| v as i64),
+                    msg.eval_duration_ns.map(|v| v as i64),
+                    msg.prompt_eval_count.map(|v| v as i64),
+                    msg.prompt_eval_duration_ns.map(|v| v as i64),
+                    now,
+                ],
+            )?;
             if let Some(limit_id) = up_to_msg_id {
                 if msg.id == limit_id {
                     break;
                 }
             }
         }
+        tx.commit()?;
         Ok(new_id)
     }
 
@@ -466,6 +497,25 @@ mod tests {
         let (_, partial_msgs) = store.load_thread(partial_fork).unwrap();
         assert_eq!(partial_msgs.len(), 1);
         assert_eq!(partial_msgs[0].content, "hi");
+    }
+
+    #[test]
+    fn failed_fork_rolls_back_partial_thread() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let tid = store.create_thread("Main", "qwen3:8b", None).unwrap();
+        store.append_message(tid, &sample_msg("user", "first")).unwrap();
+        store.append_message(tid, &sample_msg("assistant", "fail")).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_fork_message BEFORE INSERT ON messages
+                 WHEN NEW.content = 'fail'
+                 BEGIN SELECT RAISE(ABORT, 'injected test failure'); END;",
+            )
+            .unwrap();
+
+        assert!(store.fork_thread(tid, None, "Partial fork").is_err());
+        assert_eq!(store.list_threads().unwrap().len(), 1);
     }
 
     #[test]

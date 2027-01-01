@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -56,11 +56,11 @@ impl OllamaAdapter {
             error: None,
         };
 
-        let payload = OllamaGenerateRequest {
+        let mut payload = OllamaGenerateRequest {
             model,
             prompt: BENCH_PROMPT,
             stream: true,
-            think: false,
+            think: Some(false),
             options: OllamaGenerateOptions {
                 num_ctx: 2048,
                 temperature: 0.0,
@@ -69,48 +69,55 @@ impl OllamaAdapter {
         };
 
         let start = Instant::now();
-        let send_fut = self
-            .client
-            .post(self.endpoint("/api/generate"))
-            .timeout(Duration::from_secs(120))
-            .json(&payload)
-            .send();
-        tokio::pin!(send_fut);
-
         let resp = loop {
-            tokio::select! {
-                changed = cancel.changed() => {
-                    match changed {
-                        Ok(()) if *cancel.borrow() => {
-                            res.error = Some("Cancelled".to_string());
-                            return res;
-                        }
-                        Err(_) => {
-                            res.error = Some("Cancelled (cancel channel closed)".to_string());
-                            return res;
-                        }
-                        Ok(()) => {}
-                    }
-                }
-                sent = &mut send_fut => {
-                    match sent {
-                        Ok(r) => break r,
-                        Err(err) => {
-                            res.error = Some(format!("connect error: {err}"));
-                            return res;
-                        }
-                    }
-                }
-            }
-        };
+            let send_fut = self
+                .client
+                .post(self.endpoint("/api/generate"))
+                .timeout(Duration::from_secs(120))
+                .json(&payload)
+                .send();
+            tokio::pin!(send_fut);
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let short: String = body.chars().take(120).collect();
-            res.error = Some(format!("HTTP {status}: {short}"));
-            return res;
-        }
+            let resp = loop {
+                tokio::select! {
+                    changed = cancel.changed() => {
+                        match changed {
+                            Ok(()) if *cancel.borrow() => {
+                                res.error = Some("Cancelled".to_string());
+                                return res;
+                            }
+                            Err(_) => {
+                                res.error = Some("Cancelled (cancel channel closed)".to_string());
+                                return res;
+                            }
+                            Ok(()) => {}
+                        }
+                    }
+                    sent = &mut send_fut => {
+                        match sent {
+                            Ok(r) => break r,
+                            Err(err) => {
+                                res.error = Some(format!("connect error: {err}"));
+                                return res;
+                            }
+                        }
+                    }
+                }
+            };
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if payload.think.is_some() && is_think_unsupported_err(status, &body) {
+                    payload.think = None;
+                    continue;
+                }
+                let short: String = body.chars().take(120).collect();
+                res.error = Some(format!("HTTP {status}: {short}"));
+                return res;
+            }
+            break resp;
+        };
 
         let mut byte_stream = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::with_capacity(2048);
@@ -250,12 +257,17 @@ fn encode_keep_alive(raw: &str) -> Value {
     }
 }
 
+fn is_think_unsupported_err(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::BAD_REQUEST && body.to_lowercase().contains("does not support thinking")
+}
+
 #[derive(Serialize)]
 struct OllamaChatRequest<'a> {
     model: &'a str,
     messages: Vec<OllamaOutMessage<'a>>,
     stream: bool,
-    think: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     keep_alive: Value,
     options: OllamaRequestOptions,
 }
@@ -297,7 +309,8 @@ struct OllamaGenerateRequest<'a> {
     model: &'a str,
     prompt: &'a str,
     stream: bool,
-    think: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     options: OllamaGenerateOptions,
 }
 
@@ -813,11 +826,11 @@ impl RunnerAdapter for OllamaAdapter {
             })
             .collect();
 
-        let payload = OllamaChatRequest {
+        let mut payload = OllamaChatRequest {
             model: &options.model,
             messages: out_messages,
             stream: true,
-            think: options.think,
+            think: Some(options.think),
             keep_alive: encode_keep_alive(&options.keep_alive),
             options: OllamaRequestOptions {
                 num_ctx: options.num_ctx,
@@ -826,24 +839,33 @@ impl RunnerAdapter for OllamaAdapter {
             },
         };
 
-        let resp = self
-            .client
-            .post(self.endpoint("/api/chat"))
-            .json(&payload)
-            .send()
-            .await
-            .with_context(|| {
-                format!(
-                    "Cannot connect to Ollama at {}. Start it with 'ollama serve' or 'systemctl start ollama'.",
-                    self.base_url
-                )
-            })?;
+        let resp = loop {
+            let resp = self
+                .client
+                .post(self.endpoint("/api/chat"))
+                .json(&payload)
+                .send()
+                .await
+                .with_context(|| {
+                    format!(
+                        "Cannot connect to Ollama at {}. Start it with 'ollama serve' or 'systemctl start ollama'.",
+                        self.base_url
+                    )
+                })?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Ollama /api/chat returned HTTP {status}: {err_text}"));
-        }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_text = resp.text().await.unwrap_or_default();
+                if payload.think.is_some() && is_think_unsupported_err(status, &err_text) {
+                    payload.think = None;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "Ollama /api/chat returned HTTP {status}: {err_text}"
+                ));
+            }
+            break resp;
+        };
 
         let mut byte_stream = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
@@ -1101,6 +1123,51 @@ mod tests {
         assert!(finalize_ollama_chat_eof(true, GenerationStats::default()).is_ok());
         let err = finalize_ollama_chat_eof(false, GenerationStats::default()).unwrap_err();
         assert!(err.to_string().contains("done: true"));
+    }
+
+    #[test]
+    fn think_none_is_omitted_and_unsupported_error_requires_matching_bad_request() {
+        let generate_payload = OllamaGenerateRequest {
+            model: "model",
+            prompt: "prompt",
+            stream: true,
+            think: None,
+            options: OllamaGenerateOptions {
+                num_ctx: 2048,
+                temperature: 0.0,
+                num_predict: 96,
+            },
+        };
+        let generate_json = serde_json::to_value(generate_payload).unwrap();
+        assert!(generate_json.get("think").is_none());
+
+        let chat_payload = OllamaChatRequest {
+            model: "model",
+            messages: Vec::new(),
+            stream: true,
+            think: None,
+            keep_alive: Value::from("5m"),
+            options: OllamaRequestOptions {
+                num_ctx: 2048,
+                temperature: 0.0,
+                top_p: None,
+            },
+        };
+        let chat_json = serde_json::to_value(chat_payload).unwrap();
+        assert!(chat_json.get("think").is_none());
+
+        assert!(is_think_unsupported_err(
+            StatusCode::BAD_REQUEST,
+            "This model DOES NOT SUPPORT THINKING"
+        ));
+        assert!(!is_think_unsupported_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "This model does not support thinking"
+        ));
+        assert!(!is_think_unsupported_err(
+            StatusCode::BAD_REQUEST,
+            "invalid model option"
+        ));
     }
 
     #[test]

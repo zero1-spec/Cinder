@@ -1507,8 +1507,10 @@ fn line_secret_kind(line: &str) -> Option<&'static str> {
         }
     }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some((k, v)) = lower.split_once('=') {
-        let key = k.trim();
+    if let Some((k, v)) = lower.split_once('=').or_else(|| lower.split_once(':')) {
+        let key = k
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '[' | ' '));
         let val = v.trim().trim_matches('"').trim_matches('\'');
         let sensitive_key = key.ends_with("api_key")
             || key.ends_with("secret")
@@ -1845,6 +1847,19 @@ mod tests {
         assert!(redacted.contains("[REDACTED_BY_CINDER]"));
         assert!(!redacted.contains("supersecretvalue123"));
         assert!(!redacted.contains("ghp_1234567890abcdefghij"));
+    }
+
+    #[test]
+    fn detects_and_redacts_json_and_yaml_credentials() {
+        let sample =
+            "{\"password\": \"json-secret-value-123\"}\napi_key: yaml-secret-value-123\n";
+        let findings = detect_secret_patterns(sample);
+        assert_eq!(findings.len(), 2);
+
+        let (redacted, count) = redact_secrets(sample);
+        assert_eq!(count, 2);
+        assert!(!redacted.contains("json-secret-value-123"));
+        assert!(!redacted.contains("yaml-secret-value-123"));
     }
 
     #[test]

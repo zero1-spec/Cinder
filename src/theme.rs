@@ -41,7 +41,7 @@ pub fn parse_hex_color(raw: &str) -> Option<Color> {
         return Some(Color::Reset);
     }
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -258,6 +258,7 @@ mod tests {
         assert_eq!(parse_hex_color("#ff8800"), Some(Color::Rgb(255, 136, 0)));
         assert_eq!(parse_hex_color("reset"), Some(Color::Reset));
         assert_eq!(parse_hex_color("#xyz"), None);
+        assert_eq!(parse_hex_color("🔥ab"), None);
 
         let ov = ThemeOverrides {
             accent: Some("#112233".to_string()),
