@@ -25,7 +25,10 @@ use crate::edits::{
     snapshot_proposals_checkpoint, undo_last, CheckpointSummary, DiffProposal, RollbackProposal,
     UndoEntry, WorkMode, EDIT_SYSTEM_INSTRUCTION,
 };
-use crate::history::{derive_title, unix_now, HistoryStore, StoredMessage, ThreadSummary};
+use crate::history::{
+    derive_title, unix_now, HistoryStore, StoredMessage, ThreadSummary, COMPACT_SUMMARY_PREFIX,
+};
+use crate::input::TextInput;
 use crate::runner::llamacpp::LlamaCppAdapter;
 use crate::runner::ollama::OllamaAdapter;
 use crate::runner::{
@@ -70,6 +73,12 @@ pub struct ChatEntry {
 }
 
 impl ChatEntry {
+    /// A `/compact` summary stands in for deleted messages, so unlike other
+    /// system entries (UI notes) it must be sent to the model.
+    fn is_compact_summary(&self) -> bool {
+        self.role == EntryRole::System && self.content.starts_with(COMPACT_SUMMARY_PREFIX)
+    }
+
     fn to_stored(&self) -> StoredMessage {
         let role = match self.role {
             EntryRole::User => "user",
@@ -141,7 +150,7 @@ pub fn compute_context_budget(
     let system_tokens = approx(system_text);
     let history_tokens: usize = messages
         .iter()
-        .filter(|m| m.role != EntryRole::System)
+        .filter(|m| m.role != EntryRole::System || m.is_compact_summary())
         .map(|m| approx(&m.content) + 4)
         .sum();
     let total_tokens = system_tokens + attached_tokens + history_tokens;
@@ -363,7 +372,7 @@ pub struct App {
     pub history_filter_pinned: bool,
 
     pub messages: Vec<ChatEntry>,
-    pub input: String,
+    pub input: TextInput,
     pub modal: ActiveModal,
     pub banner: Option<(bool, String)>,
 
@@ -429,7 +438,17 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(mut config: Config, startup_notice: Option<String>) -> Result<Self> {
+    pub fn new(config: Config, startup_notice: Option<String>) -> Result<Self> {
+        let workspace = Workspace::from_cwd(config.max_file_kb)?;
+        Self::with_stores(config, startup_notice, workspace, HistoryStore::open)
+    }
+
+    fn with_stores(
+        mut config: Config,
+        startup_notice: Option<String>,
+        workspace: Workspace,
+        open_history: impl FnOnce() -> Result<HistoryStore>,
+    ) -> Result<Self> {
         if config.strict_localhost && !config.is_active_host_local() {
             return Err(anyhow!(
                 "Blocked non-localhost endpoint '{}' because strict_localhost = true in config.toml.",
@@ -440,7 +459,6 @@ impl App {
             RunnerKind::Ollama => Arc::new(OllamaAdapter::new(&config.ollama_url)?),
             RunnerKind::LlamaCpp => Arc::new(LlamaCppAdapter::new(&config.llamacpp_url)?),
         };
-        let workspace = Workspace::from_cwd(config.max_file_kb)?;
         let sidebar_tree = workspace.list_tree(4);
         let workspace_files = workspace.list_files();
         let git_status = workspace.git_status();
@@ -456,7 +474,7 @@ impl App {
         };
         let (tx, rx) = mpsc::unbounded_channel();
 
-        let (history, history_notice) = match HistoryStore::open() {
+        let (history, history_notice) = match open_history() {
             Ok(store) => (Some(store), None),
             Err(err) => (None, Some(format!("SQLite history disabled: {err}"))),
         };
@@ -511,7 +529,7 @@ impl App {
             history_submode: HistorySubMode::Browse,
             history_filter_pinned: false,
             messages: Vec::new(),
-            input: String::new(),
+            input: TextInput::default(),
             modal: ActiveModal::None,
             banner,
             incognito: false,
@@ -769,62 +787,61 @@ impl App {
         }
         let mut reloaded = 0usize;
         let mut missing = Vec::new();
+        let mut redacted = Vec::new();
         for (rel, is_virtual) in paths {
-            if is_virtual && rel == "@diff" {
+            let loaded = if is_virtual && rel == "@diff" {
                 let max_bytes = (self.config.max_file_kb.max(1) * 1024) as usize;
-                match self.workspace.git_unstaged_diff(max_bytes) {
-                    Ok(diff) => {
-                        let hash = fnv1a_bytes(diff.as_bytes());
-                        let approx_tokens = (diff.chars().count() as f64 / 4.0).ceil() as usize;
-                        if let Some(slot) = self.attached_files.iter_mut().find(|f| f.rel_path == "@diff") {
-                            slot.size_bytes = diff.len() as u64;
-                            slot.content = diff;
-                            slot.approx_tokens = approx_tokens;
-                            slot.content_hash = hash;
-                            reloaded += 1;
-                        }
-                    }
-                    Err(_) => missing.push(rel),
-                }
+                self.workspace.git_unstaged_diff(max_bytes).map(diff_attachment)
             } else {
-                match self.workspace.read_file_for_context(&rel) {
-                    Ok(fresh) => {
-                        if let Some(slot) = self.attached_files.iter_mut().find(|f| f.rel_path == rel) {
-                            *slot = fresh;
-                            reloaded += 1;
-                        }
-                    }
-                    Err(_) => missing.push(rel),
-                }
+                self.workspace.read_file_for_context(&rel)
+            };
+            let Ok(mut fresh) = loaded else {
+                missing.push(rel);
+                continue;
+            };
+            // Never pull raw secrets in without asking: reload redacted and let the
+            // user re-add the file if they want to confirm the raw version.
+            if !detect_secret_patterns(&fresh.content).is_empty() {
+                let (content, _) = redact_secrets(&fresh.content);
+                fresh.approx_tokens = approx_token_count(&content);
+                fresh.content = content;
+                redacted.push(rel.clone());
+            }
+            if let Some(slot) = self.attached_files.iter_mut().find(|f| f.rel_path == rel) {
+                *slot = fresh;
+                reloaded += 1;
             }
         }
         self.refresh_stale_files();
         self.refresh_attached_token_count();
-        if missing.is_empty() {
-            self.banner = Some((false, format!("Reloaded {reloaded} changed attachment(s) from disk.")));
+        let mut msg = if missing.is_empty() {
+            format!("Reloaded {reloaded} changed attachment(s) from disk.")
         } else {
-            self.banner = Some((
-                true,
-                format!("Reloaded {reloaded}; could not refresh: {}", missing.join(", ")),
+            format!("Reloaded {reloaded}; could not refresh: {}", missing.join(", "))
+        };
+        if !redacted.is_empty() {
+            msg.push_str(&format!(
+                " Secrets redacted in: {} (attach again to choose the raw version).",
+                redacted.join(", ")
             ));
         }
+        self.banner = Some((!missing.is_empty(), msg));
     }
 
     fn update_at_autocomplete(&mut self) {
         self.at_matches.clear();
         self.at_index = 0;
 
-        let Some(at_pos) = self.input.rfind('@') else {
+        // Only the token being typed at the cursor counts.
+        let typed = &self.input[..self.input.cursor()];
+        let Some(at_pos) = typed.rfind('@') else {
             return;
         };
         // Only activate when @ starts input or follows whitespace.
-        if at_pos > 0 {
-            let prev = self.input[..at_pos].chars().last().unwrap_or(' ');
-            if !prev.is_whitespace() {
-                return;
-            }
+        if typed[..at_pos].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+            return;
         }
-        let query = &self.input[at_pos + 1..];
+        let query = &typed[at_pos + 1..];
         if query.contains(char::is_whitespace) {
             return;
         }
@@ -847,11 +864,8 @@ impl App {
         let Some(chosen) = self.at_matches.get(self.at_index).cloned() else {
             return;
         };
-        if let Some(at_pos) = self.input.rfind('@') {
-            self.input.truncate(at_pos);
-            self.input.push('@');
-            self.input.push_str(&chosen);
-            self.input.push(' ');
+        if let Some(at_pos) = self.input[..self.input.cursor()].rfind('@') {
+            self.input.replace_before_cursor(at_pos, &format!("@{chosen} "));
         }
         if chosen == "diff" {
             if let Err(err) = self.attach_git_diff() {
@@ -915,25 +929,23 @@ impl App {
             self.modal = ActiveModal::ConfirmSecretAttach;
             return Ok("Secret guard paused @diff attachment — confirm in modal.".to_string());
         }
-        let hash = fnv1a_bytes(diff.as_bytes());
-        let size_bytes = diff.len() as u64;
-        let approx_tokens = (diff.chars().count() as f64 / 4.0).ceil() as usize;
-        let file = AttachedFile {
-            rel_path: "@diff".to_string(),
-            content: diff,
-            size_bytes,
-            approx_tokens,
-            mtime_secs: None,
-            content_hash: hash,
-            is_virtual: true,
-        };
-        Ok(self.attach_file_final(file))
+        Ok(self.attach_file_final(diff_attachment(diff)))
     }
 
-    fn attach_content_confirmed(&mut self, rel_path: String, content: String, is_diff: bool) {
-        let hash = fnv1a_bytes(content.as_bytes());
-        let size_bytes = content.len() as u64;
-        let approx_tokens = (content.chars().count() as f64 / 4.0).ceil() as usize;
+    fn attach_content_confirmed(&mut self, pending: PendingSecretAttach, redact: bool) {
+        let PendingSecretAttach {
+            rel_path,
+            raw_content,
+            redacted_content,
+            is_diff,
+            ..
+        } = pending;
+        // Hash and size describe the source on disk, not the redacted copy, so that
+        // a redacted attachment is not reported as stale when nothing changed.
+        let hash = fnv1a_bytes(raw_content.as_bytes());
+        let size_bytes = raw_content.len() as u64;
+        let content = if redact { redacted_content } else { raw_content };
+        let approx_tokens = approx_token_count(&content);
         let mtime_secs = if is_diff {
             None
         } else {
@@ -1432,10 +1444,56 @@ impl App {
 
     fn handle_term_event(&mut self, ev: Event) {
         match ev {
-            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    || (key.kind == KeyEventKind::Repeat && self.accepts_repeat(&key)) =>
+            {
+                self.handle_key(key)
+            }
+            Event::Paste(text) => self.handle_paste(&text),
             Event::Mouse(mouse) if self.config.mouse_enabled => self.handle_mouse(mouse),
             Event::Resize(_, _) => {}
             _ => {}
+        }
+    }
+
+    /// Held keys may repeat typing and movement, never submits, toggles, or approvals.
+    fn accepts_repeat(&self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Backspace
+            | KeyCode::Delete => true,
+            KeyCode::Char(_) => {
+                matches!(self.modal, ActiveModal::None)
+                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            }
+            _ => false,
+        }
+    }
+
+    /// Pasted text is only ever inserted: it never submits or triggers shortcuts.
+    fn handle_paste(&mut self, raw: &str) {
+        let text: String = raw
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+            .collect();
+        if matches!(self.modal, ActiveModal::None) {
+            self.focus = FocusPane::Composer;
+            self.input.insert(&text);
+            self.at_matches.clear();
+        } else if self.is_modal_text_input_active(false, false) {
+            // Search and rename boxes hold a single line.
+            let line = text.trim().lines().next().unwrap_or_default();
+            for c in line.chars().filter(|c| !c.is_control()) {
+                self.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
         }
     }
 
@@ -1579,7 +1637,8 @@ impl App {
                 return;
             }
 
-            if matches_binding(&kb.model_picker, &key) {
+            // Many terminals send Ctrl+M as plain Enter, so F2 always works too.
+            if matches_binding(&kb.model_picker, &key) || key.code == KeyCode::F(2) {
                 self.modal = if matches!(self.modal, ActiveModal::ModelPicker) {
                     ActiveModal::None
                 } else {
@@ -1645,21 +1704,13 @@ impl App {
             ActiveModal::ConfirmSecretAttach => match key.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     if let Some(pending) = self.pending_secret_attach.take() {
-                        self.attach_content_confirmed(
-                            pending.rel_path,
-                            pending.redacted_content,
-                            pending.is_diff,
-                        );
+                        self.attach_content_confirmed(pending, true);
                     }
                     self.modal = ActiveModal::None;
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     if let Some(pending) = self.pending_secret_attach.take() {
-                        self.attach_content_confirmed(
-                            pending.rel_path,
-                            pending.raw_content,
-                            pending.is_diff,
-                        );
+                        self.attach_content_confirmed(pending, false);
                     }
                     self.modal = ActiveModal::None;
                 }
@@ -1760,7 +1811,7 @@ impl App {
         }
         let mut items = vec![
             PaletteItem { category: "Runner".into(), label: "Switch Runner (Ollama / llama.cpp)".into(), hint: "Ctrl+R".into(), action: "open:runner".into() },
-            PaletteItem { category: "Model".into(), label: "Pick Model".into(), hint: "Ctrl+M".into(), action: "open:models".into() },
+            PaletteItem { category: "Model".into(), label: "Pick Model".into(), hint: "Ctrl+M / F2".into(), action: "open:models".into() },
             PaletteItem { category: "Config".into(), label: "Reload config.toml".into(), hint: "/reload".into(), action: "cmd:/reload".into() },
             PaletteItem { category: "Mode".into(), label: "Mode: chat".into(), hint: "default conversation".into(), action: "cmd:/mode chat".into() },
             PaletteItem { category: "Mode".into(), label: "Mode: read".into(), hint: "inspect only (never writes)".into(), action: "cmd:/mode read".into() },
@@ -2321,7 +2372,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 if let Some(p) = self.suggest_pending_prompt.take() {
-                    self.input = p;
+                    self.input.set(p);
                 }
                 self.modal = ActiveModal::None;
             }
@@ -2382,7 +2433,7 @@ impl App {
                     }
                 }
                 if let Some(prompt) = pending {
-                    self.input = prompt;
+                    self.input.set(prompt);
                     if !deferred_secret {
                         self.banner = Some((
                             false,
@@ -2813,6 +2864,8 @@ impl App {
             return;
         }
 
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let word = ctrl || alt;
         match key.code {
             KeyCode::Esc => {
                 if self.pull_state.is_some() {
@@ -2829,7 +2882,7 @@ impl App {
                 }
             }
             KeyCode::Enter if shift || alt => {
-                self.input.push('\n');
+                self.input.insert("\n");
                 self.update_at_autocomplete();
             }
             KeyCode::Enter => {
@@ -2846,8 +2899,47 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
-                self.input.pop();
+                if word {
+                    self.input.delete_word_left();
+                } else {
+                    self.input.backspace();
+                }
                 self.update_at_autocomplete();
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+                self.update_at_autocomplete();
+            }
+            KeyCode::Left => {
+                if word {
+                    self.input.word_left();
+                } else {
+                    self.input.left();
+                }
+                self.at_matches.clear();
+            }
+            KeyCode::Right => {
+                if word {
+                    self.input.word_right();
+                } else {
+                    self.input.right();
+                }
+                self.at_matches.clear();
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let width = self.composer_rect.map_or(80, |r| r.width);
+                let up = key.code == KeyCode::Up;
+                let target =
+                    crate::ui::composer_row_target(&self.input, self.input.cursor(), width, up);
+                self.input.move_to(target);
+            }
+            KeyCode::Home => {
+                self.input.line_start();
+                self.at_matches.clear();
+            }
+            KeyCode::End if !ctrl && !self.input.is_empty() => {
+                self.input.line_end();
+                self.at_matches.clear();
             }
             KeyCode::PageUp => {
                 self.auto_follow = false;
@@ -2865,8 +2957,19 @@ impl App {
                 self.auto_follow = true;
                 self.scroll_offset = self.last_max_scroll;
             }
+            // Ctrl+Alt together is AltGr, which types ordinary characters.
+            KeyCode::Char(c) if ctrl != alt => {
+                match c {
+                    'a' if ctrl => self.input.line_start(),
+                    'e' if ctrl => self.input.line_end(),
+                    'w' if ctrl => self.input.delete_word_left(),
+                    'u' if ctrl => self.input.delete_to_line_start(),
+                    _ => return,
+                }
+                self.at_matches.clear();
+            }
             KeyCode::Char(c) => {
-                self.input.push(c);
+                self.input.insert(c.encode_utf8(&mut [0; 4]));
                 self.update_at_autocomplete();
             }
             _ => {}
@@ -2937,7 +3040,7 @@ impl App {
             }
             KeyCode::Char('/') => {
                 self.focus = FocusPane::Composer;
-                self.input.push('/');
+                self.input.insert("/");
             }
             KeyCode::Char('?') => {
                 self.modal = ActiveModal::Help;
@@ -3453,6 +3556,7 @@ impl App {
 
     fn start_new_thread(&mut self) {
         self.cancel_generation();
+        self.cancel_compaction();
         self.active_thread_id = None;
         self.thread_title.clear();
         self.messages.clear();
@@ -3464,6 +3568,7 @@ impl App {
 
     fn load_thread_by_id(&mut self, thread_id: i64) {
         self.cancel_generation();
+        self.cancel_compaction();
         let Some(store) = &self.history else { return };
         match store.load_thread(thread_id) {
             Ok((summary, stored_msgs)) => {
@@ -3490,7 +3595,7 @@ impl App {
             return;
         }
         if self.active_model.trim().is_empty() {
-            self.banner = Some((true, "No active model selected. Press Ctrl+M.".to_string()));
+            self.banner = Some((true, "No active model selected. Press Ctrl+M or F2.".to_string()));
             return;
         }
         if self
@@ -3542,6 +3647,7 @@ impl App {
                 }
             }
         }
+        self.cancel_compaction();
         if let Some(n) = keep_count {
             self.messages.truncate(n.min(self.messages.len()));
         }
@@ -3580,7 +3686,7 @@ impl App {
             return;
         }
         if self.active_model.trim().is_empty() {
-            self.banner = Some((true, "Select a local model first (Ctrl+M).".to_string()));
+            self.banner = Some((true, "Select a local model first (Ctrl+M or F2).".to_string()));
             return;
         }
         if self.messages.len() <= keep_recent {
@@ -3601,13 +3707,10 @@ impl App {
             };
             transcript.push_str(&format!("{who}: {}\n\n", m.content));
         }
-        if transcript.len() > 24_000 {
-            let mut end = 24_000;
-            while end > 0 && !transcript.is_char_boundary(end) {
-                end -= 1;
-            }
-            transcript.truncate(end);
-        }
+        // Long transcripts are summarized in parts that fit num_ctx, leaving room for
+        // the instructions, the running summary, and the reply (~3 bytes per token).
+        let part_bytes = ((self.config.num_ctx as usize).saturating_sub(2048) * 3).clamp(1_500, 24_000);
+        let parts = split_transcript(&transcript, part_bytes);
 
         let runner = Arc::clone(&self.runner);
         let model = self.active_model.clone();
@@ -3622,58 +3725,72 @@ impl App {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.compact_cancel_tx = Some(cancel_tx);
-        let cancel_check = cancel_rx.clone();
 
         tokio::spawn(async move {
-            let msgs = vec![
-                ChatMessage {
-                    role: "system".to_string(),
-                    content: "Summarize the conversation history concisely into key facts, decisions, file paths, and open questions. Plain bullet points only.".to_string(),
-                    thinking: None,
-                },
-                ChatMessage {
-                    role: "user".to_string(),
-                    content: transcript,
-                    thinking: None,
-                },
-            ];
-            let opts = GenerationOptions {
-                model,
-                think: false,
-                num_ctx,
-                temperature: 0.2,
-                top_p: None,
-                keep_alive,
-                n_predict: 512,
-            };
-            let (stx, mut srx) = mpsc::unbounded_channel();
-            let handle = tokio::spawn(async move {
-                runner.chat_stream(msgs, opts, stx, cancel_rx).await
-            });
             let mut summary = String::new();
             let mut err_out: Option<String> = None;
-            while let Some(ev) = srx.recv().await {
-                match ev {
-                    StreamEvent::ContentDelta(d) => summary.push_str(&d),
-                    StreamEvent::Error(e) => {
-                        err_out = Some(e);
-                        break;
+            for part in parts {
+                let content = if summary.is_empty() {
+                    part
+                } else {
+                    format!("Summary so far:\n{summary}\n\nConversation continues:\n{part}")
+                };
+                let msgs = vec![
+                    ChatMessage {
+                        role: "system".to_string(),
+                        content: "Summarize the conversation history concisely into key facts, decisions, file paths, and open questions. If a summary so far is given, return one updated summary that keeps its important points. Plain bullet points only, under 300 words.".to_string(),
+                        thinking: None,
+                    },
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content,
+                        thinking: None,
+                    },
+                ];
+                let opts = GenerationOptions {
+                    model: model.clone(),
+                    think: false,
+                    num_ctx,
+                    temperature: 0.2,
+                    top_p: None,
+                    keep_alive: keep_alive.clone(),
+                    n_predict: 512,
+                };
+                let (stx, mut srx) = mpsc::unbounded_channel();
+                let part_runner = Arc::clone(&runner);
+                let part_cancel = cancel_rx.clone();
+                let handle = tokio::spawn(async move {
+                    part_runner.chat_stream(msgs, opts, stx, part_cancel).await
+                });
+                let mut reply = String::new();
+                while let Some(ev) = srx.recv().await {
+                    match ev {
+                        StreamEvent::ContentDelta(d) => reply.push_str(&d),
+                        StreamEvent::Error(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                        StreamEvent::Done(_) => break,
+                        _ => {}
                     }
-                    StreamEvent::Done(_) => break,
-                    _ => {}
                 }
-            }
-            let join_res = handle.await;
-            if *cancel_check.borrow() {
-                return;
-            }
-            if err_out.is_none() {
-                match join_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => err_out = Some(format!("{e:#}")),
-                    Err(join_err) => {
-                        err_out = Some(format!("compaction task aborted: {join_err}"));
+                let join_res = handle.await;
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                if err_out.is_none() {
+                    match join_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => err_out = Some(format!("{e:#}")),
+                        Err(join_err) => {
+                            err_out = Some(format!("compaction task aborted: {join_err}"));
+                        }
                     }
+                }
+                summary = reply.trim().to_string();
+                // An empty part would silently drop everything summarized so far.
+                if err_out.is_some() || summary.is_empty() {
+                    break;
                 }
             }
             if let Some(err) = err_out {
@@ -3687,24 +3804,16 @@ impl App {
     }
 
     fn apply_compaction(&mut self, pending: PendingCompact) {
-        if self.messages.len() <= pending.keep_recent {
+        // Replace exactly the messages that were summarized; more may have arrived since.
+        let split_at = pending.older_count;
+        if self.messages.len() < split_at {
+            self.banner = Some((true, "Compaction skipped: the conversation changed.".to_string()));
             return;
-        }
-        let split_at = self.messages.len() - pending.keep_recent;
-        let removed: Vec<ChatEntry> = self.messages.drain(..split_at).collect();
-        if !self.incognito {
-            if let Some(store) = &self.history {
-                for m in &removed {
-                    if let Some(id) = m.db_id {
-                        let _ = store.delete_message_by_id(id);
-                    }
-                }
-            }
         }
         let mut memory_entry = ChatEntry {
             db_id: None,
             role: EntryRole::System,
-            content: format!("[Compacted summary of {} older message(s)]\n{}", pending.older_count, pending.summary),
+            content: format!("{COMPACT_SUMMARY_PREFIX}{} older message(s)]\n{}", pending.older_count, pending.summary),
             thinking: String::new(),
             thinking_expanded: false,
             thinking_elapsed_ms: 0,
@@ -3713,15 +3822,25 @@ impl App {
         };
         if !self.incognito {
             if let (Some(store), Some(tid)) = (&self.history, self.active_thread_id) {
-                if let Ok(id) = store.append_message(tid, &memory_entry.to_stored()) {
-                    memory_entry.db_id = Some(id);
+                let old_ids: Vec<i64> =
+                    self.messages[..split_at].iter().filter_map(|m| m.db_id).collect();
+                match store.replace_with_summary(tid, &old_ids, &memory_entry.to_stored()) {
+                    Ok(id) => memory_entry.db_id = Some(id),
+                    Err(err) => {
+                        self.banner = Some((true, format!("Compaction failed, history kept: {err}")));
+                        return;
+                    }
                 }
             }
         }
-        self.messages.insert(0, memory_entry);
+        self.messages.splice(..split_at, [memory_entry]);
+        if let Some(idx) = &mut self.active_stream_msg_idx {
+            // A reply may be streaming; keep pointing at it after the shift.
+            *idx = (*idx + 1).saturating_sub(split_at);
+        }
         self.banner = Some((
             false,
-            format!("Compacted {} older message(s); kept {} recent.", pending.older_count, pending.keep_recent),
+            format!("Compacted {} older message(s); kept {} recent.", split_at, self.messages.len() - 1),
         ));
     }
 
@@ -3733,7 +3852,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(" ");
             if cleaned.trim().is_empty() {
-                self.input = "@auto ".to_string();
+                self.input.set("@auto ");
                 self.banner = Some((true, "Add a task description after @auto (e.g. '@auto fix auth token').".to_string()));
             } else {
                 self.open_suggest_files(&cleaned, Some(cleaned.clone()));
@@ -3741,6 +3860,7 @@ impl App {
             return;
         }
         if self.is_generating {
+            self.input.set(text);
             self.banner = Some((
                 true,
                 "Wait for current generation or press Esc to stop.".to_string(),
@@ -3748,9 +3868,10 @@ impl App {
             return;
         }
         if self.active_model.trim().is_empty() {
+            self.input.set(text);
             self.banner = Some((
                 true,
-                "No model selected. Press Ctrl+M to pick an installed Ollama model.".to_string(),
+                "No model selected. Press Ctrl+M or F2 to pick an installed Ollama model.".to_string(),
             ));
             return;
         }
@@ -3844,13 +3965,7 @@ impl App {
         Some(ctx)
     }
 
-    fn begin_assistant_stream(&mut self) {
-        if self.is_generating || self.cancel_tx.is_some() {
-            self.cancel_generation();
-        }
-        self.think_splitter.reset();
-        self.auto_follow = true;
-
+    fn build_chat_payload(&self) -> Vec<ChatMessage> {
         let mut payload_msgs = Vec::new();
         if let Some(sys) = self.build_system_message() {
             payload_msgs.push(ChatMessage {
@@ -3870,6 +3985,8 @@ impl App {
             let role = match entry.role {
                 EntryRole::User => "user",
                 EntryRole::Assistant => "assistant",
+                // Summaries derive from chat content, so they are data, not instructions.
+                EntryRole::System if entry.is_compact_summary() => "user",
                 EntryRole::System => continue,
             };
             payload_msgs.push(ChatMessage {
@@ -3878,6 +3995,17 @@ impl App {
                 thinking: None,
             });
         }
+        payload_msgs
+    }
+
+    fn begin_assistant_stream(&mut self) {
+        if self.is_generating || self.cancel_tx.is_some() {
+            self.cancel_generation();
+        }
+        self.think_splitter.reset();
+        self.auto_follow = true;
+
+        let payload_msgs = self.build_chat_payload();
 
         let mut assistant_entry = ChatEntry {
             db_id: None,
@@ -4526,6 +4654,44 @@ impl App {
     }
 }
 
+fn approx_token_count(text: &str) -> usize {
+    (text.chars().count() as f64 / 4.0).ceil() as usize
+}
+
+fn diff_attachment(diff: String) -> AttachedFile {
+    AttachedFile {
+        rel_path: "@diff".to_string(),
+        size_bytes: diff.len() as u64,
+        approx_tokens: approx_token_count(&diff),
+        mtime_secs: None,
+        content_hash: fnv1a_bytes(diff.as_bytes()),
+        is_virtual: true,
+        content: diff,
+    }
+}
+
+/// Split into parts of at most `max_bytes`, preferring line breaks. Nothing is dropped.
+fn split_transcript(text: &str, max_bytes: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while rest.len() > max_bytes {
+        let mut end = max_bytes;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(nl) = rest[..end].rfind('\n') {
+            end = nl + 1;
+        }
+        let (head, tail) = rest.split_at(end);
+        parts.push(head.to_string());
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        parts.push(rest.to_string());
+    }
+    parts
+}
+
 enum ClipboardAttempt {
     Ok,
     Missing,
@@ -4644,6 +4810,342 @@ fn lang_to_ext(lang: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Records every request and answers each with "summary N".
+    #[derive(Default)]
+    struct FakeRunner {
+        calls: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RunnerAdapter for FakeRunner {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn base_url(&self) -> &str {
+            ""
+        }
+        async fn health(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(Vec::new())
+        }
+        async fn list_running(&self) -> Result<Vec<RunningModel>> {
+            Ok(Vec::new())
+        }
+        async fn unload_model(&self, _model: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn pull_model(
+            &self,
+            _model: &str,
+            _tx: mpsc::UnboundedSender<PullProgress>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn delete_model(&self, _model: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn show_model(&self, _model: &str) -> Result<ModelDetails> {
+            Err(anyhow!("unsupported"))
+        }
+        async fn chat_stream(
+            &self,
+            messages: Vec<ChatMessage>,
+            _options: GenerationOptions,
+            tx: mpsc::UnboundedSender<StreamEvent>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<()> {
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(messages);
+                calls.len()
+            };
+            let _ = tx.send(StreamEvent::ContentDelta(format!("summary {n}")));
+            Ok(())
+        }
+    }
+
+    /// App on a throwaway workspace with in-memory history and a fake model.
+    fn test_app(label: &str) -> (App, Arc<FakeRunner>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("cinder_app_{label}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let workspace = Workspace::new(root.clone(), 256).unwrap();
+        let mut app =
+            App::with_stores(Config::default(), None, workspace, HistoryStore::open_in_memory).unwrap();
+        let runner = Arc::new(FakeRunner::default());
+        app.runner = runner.clone();
+        app.active_model = "fake".to_string();
+        (app, runner, root)
+    }
+
+    fn add_message(app: &mut App, role: EntryRole, content: &str) {
+        let store = app.history.as_ref().unwrap();
+        let tid = *app
+            .active_thread_id
+            .get_or_insert_with(|| store.create_thread("t", "fake", None).unwrap());
+        let mut entry = ChatEntry {
+            db_id: None,
+            role,
+            content: content.to_string(),
+            thinking: String::new(),
+            thinking_expanded: false,
+            thinking_elapsed_ms: 0,
+            model: None,
+            stats: None,
+        };
+        entry.db_id = Some(store.append_message(tid, &entry.to_stored()).unwrap());
+        app.messages.push(entry);
+    }
+
+    async fn wait_for_compact_modal(app: &mut App) {
+        while !matches!(app.modal, ActiveModal::ConfirmCompact) {
+            let ev = tokio::time::timeout(Duration::from_secs(5), app.rx.recv())
+                .await
+                .expect("compaction timed out")
+                .unwrap();
+            app.handle_app_event(ev);
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_term_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn contents(app: &App) -> Vec<String> {
+        app.messages.iter().map(|m| m.content.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn compaction_summary_reaches_model_and_survives_reload() {
+        let (mut app, _, root) = test_app("compact");
+        for i in 0..4 {
+            add_message(&mut app, EntryRole::User, &format!("question {i}"));
+            add_message(&mut app, EntryRole::Assistant, &format!("answer {i}"));
+        }
+        app.start_compaction(2);
+        wait_for_compact_modal(&mut app).await;
+        // A message that arrives before the user confirms must not be deleted.
+        add_message(&mut app, EntryRole::User, "late question");
+        press(&mut app, KeyCode::Char('y'));
+
+        let expected = vec![
+            "[Compacted summary of 6 older message(s)]\nsummary 1",
+            "question 3",
+            "answer 3",
+            "late question",
+        ];
+        assert_eq!(contents(&app), expected);
+
+        app.push_system("just a UI note");
+        let sent: Vec<String> = app.build_chat_payload().into_iter().map(|m| m.content).collect();
+        assert!(sent.ends_with(&expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        assert!(!sent.iter().any(|c| c.contains("UI note")));
+
+        let tid = app.active_thread_id.unwrap();
+        app.load_thread_by_id(tid);
+        assert_eq!(contents(&app), expected);
+        app.fork_current_thread(None);
+        assert_ne!(app.active_thread_id, Some(tid));
+        assert_eq!(contents(&app), expected);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizes_entire_long_history() {
+        let (mut app, runner, root) = test_app("compact_long");
+        for i in 0..12 {
+            add_message(&mut app, EntryRole::User, &format!("marker-{i}. {}", "é".repeat(4000)));
+        }
+        app.start_compaction(2);
+        wait_for_compact_modal(&mut app).await;
+
+        let calls = runner.calls.lock().unwrap();
+        assert!(calls.len() > 1);
+        let all: String = calls.iter().map(|c| c[1].content.as_str()).collect();
+        for i in 0..10 {
+            assert!(all.contains(&format!("marker-{i}.")), "message {i} was not summarized");
+        }
+        assert!(calls[1][1].content.contains("summary 1"));
+        drop(calls);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn switching_threads_cancels_compaction() {
+        let (mut app, _, root) = test_app("compact_switch");
+        for i in 0..6 {
+            add_message(&mut app, EntryRole::User, &format!("q{i}"));
+        }
+        app.start_compaction(2);
+        app.start_new_thread();
+        assert!(!app.is_compacting);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_transcript_keeps_all_text() {
+        let text = format!("first\n{}\nlast", "é".repeat(50));
+        let parts = split_transcript(&text, 21);
+        assert!(parts.iter().all(|p| p.len() <= 21));
+        assert_eq!(parts.concat(), text);
+    }
+
+    #[tokio::test]
+    async fn refresh_never_exposes_secrets_unasked() {
+        let (mut app, _, root) = test_app("refresh_secret");
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        fs::write(root.join("a.txt"), format!("one\n{token}\n")).unwrap();
+        fs::write(root.join("b.txt"), "clean\n").unwrap();
+
+        app.attach_file("a.txt").unwrap();
+        press(&mut app, KeyCode::Char('r'));
+        app.attach_file("b.txt").unwrap();
+        assert_eq!(app.attached_files.len(), 2);
+        // Redacted attachments match the file on disk, so they are not stale.
+        assert!(!app.workspace.check_attached_stale(&app.attached_files[0]));
+
+        fs::write(root.join("a.txt"), format!("one changed\n{token}\n")).unwrap();
+        fs::write(root.join("b.txt"), format!("now has\n{token}\n")).unwrap();
+        app.refresh_changed_attachments();
+
+        assert!(app.attached_files[0].content.contains("one changed"));
+        assert!(app.attached_files[1].content.contains("now has"));
+        for f in &app.attached_files {
+            assert!(!f.content.contains(&token), "{} leaked", f.rel_path);
+            assert!(!app.workspace.check_attached_stale(f));
+        }
+        assert!(app.banner.as_ref().unwrap().1.contains("Secrets redacted in: a.txt, b.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_term_event(Event::Key(KeyEvent::new(code, modifiers)));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[tokio::test]
+    async fn composer_edits_in_the_middle() {
+        let (mut app, _, root) = test_app("edit_middle");
+        type_text(&mut app, "fix teh bug");
+        press_with(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Left);
+        type_text(&mut app, "h");
+        assert_eq!(&*app.input, "fix the bug");
+
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        press(&mut app, KeyCode::End);
+        type_text(&mut app, "!");
+        assert_eq!(&*app.input, "ix the bug!");
+
+        // Unbound shortcuts do not type letters, but AltGr characters do.
+        press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press_with(&mut app, KeyCode::Char('€'), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!(&*app.input, "ix the bug!€");
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(&*app.input, "ix the ");
+        press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(app.input.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn up_and_down_move_between_lines() {
+        let (mut app, _, root) = test_app("edit_rows");
+        app.input.set("abc\ndef");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Up);
+        type_text(&mut app, "X");
+        press(&mut app, KeyCode::Down);
+        type_text(&mut app, "Y");
+        assert_eq!(&*app.input, "abXc\ndefY");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn at_completion_works_mid_text() {
+        let (mut app, _, root) = test_app("edit_at");
+        fs::write(root.join("main.txt"), "hello").unwrap();
+        app.workspace_files = vec!["main.txt".to_string()];
+        app.input.set("explain  please @later");
+        app.input.move_to(8);
+        type_text(&mut app, "@mai");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(&*app.input, "explain @main.txt  please @later");
+        assert_eq!(app.attached_files.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn paste_inserts_without_submitting() {
+        let (mut app, _, root) = test_app("paste");
+        type_text(&mut app, "see: .");
+        press(&mut app, KeyCode::Left);
+        app.handle_term_event(Event::Paste("a\r\n\tb\rc\x1b\n".to_string()));
+        assert_eq!(&*app.input, "see: a\n\tb\nc\n.");
+        assert!(app.messages.is_empty());
+
+        // A search box takes one line; a confirmation must not react to a pasted "y".
+        press(&mut app, KeyCode::F(2));
+        assert!(matches!(app.modal, ActiveModal::ModelPicker));
+        app.handle_term_event(Event::Paste("qwen\nsecond".to_string()));
+        assert_eq!(app.picker_query, "qwen");
+        app.pending_compact = Some(PendingCompact {
+            summary: String::new(),
+            older_count: 0,
+            keep_recent: 2,
+        });
+        app.modal = ActiveModal::ConfirmCompact;
+        app.handle_term_event(Event::Paste("y".to_string()));
+        assert!(app.pending_compact.is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn held_keys_repeat_edits_but_not_submits() {
+        let (mut app, _, root) = test_app("repeat");
+        app.input.set("abcd");
+        let repeat = |code| {
+            Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat))
+        };
+        app.handle_term_event(repeat(KeyCode::Backspace));
+        app.handle_term_event(repeat(KeyCode::Char('x')));
+        app.handle_term_event(repeat(KeyCode::Enter));
+        assert_eq!(&*app.input, "abcx");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rejected_prompt_stays_in_input() {
+        let (mut app, _, root) = test_app("keep_input");
+        app.input.set("my long question");
+        app.is_generating = true;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(&*app.input, "my long question");
+
+        app.is_generating = false;
+        app.active_model.clear();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(&*app.input, "my long question");
+
+        app.active_model = "fake".to_string();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.input.is_empty());
+        assert_eq!(app.messages[0].content, "my long question");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn calculates_context_budget_and_warnings() {

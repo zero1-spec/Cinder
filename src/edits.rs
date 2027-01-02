@@ -405,7 +405,18 @@ fn prepare_search_replace_against_text(
         };
     }
 
-    let updated_lf = normalized_old.replacen(&normalized_search, &normalized_replace, 1);
+    let start = normalized_old.find(&normalized_search).unwrap_or(0);
+    let mut end = start + normalized_search.len();
+    let starts_line = start == 0 || normalized_old[..start].ends_with('\n');
+    if normalized_replace.is_empty() && starts_line && normalized_old[end..].starts_with('\n') {
+        // Deleting whole lines: take the final line break too, or a blank line is left behind.
+        end += 1;
+    }
+    let updated_lf = format!(
+        "{}{normalized_replace}{}",
+        &normalized_old[..start],
+        &normalized_old[end..]
+    );
     let diff_lines = build_unified_diff_lines(rel, &normalized_old, &updated_lf);
     DiffProposal {
         rel_path: rel.to_string(),
@@ -1201,6 +1212,21 @@ pub fn ok() -> bool { true }
         assert!(matches!(blocks[0].kind, EditBlockKind::SearchReplace { .. }));
         assert_eq!(blocks[1].path, "src/helper.rs");
         assert!(matches!(blocks[1].kind, EditBlockKind::CreateFile { .. }));
+    }
+
+    #[test]
+    fn deleting_lines_leaves_no_blank_line() {
+        let updated = |old: &str, search: &str, replace: &str| {
+            prepare_search_replace_against_text("a.rs", old, 0, search, replace)
+                .new_content
+                .unwrap()
+        };
+        assert_eq!(updated("a\nb\nc\n", "b", ""), "a\nc\n");
+        assert_eq!(updated("a\nb\nc\n", "a\nb", ""), "c\n");
+        assert_eq!(updated("a\r\nb\r\nc\r\n", "b", ""), "a\r\nc\r\n");
+        // Removing part of a line must not join it with the next one.
+        assert_eq!(updated("let a = 1; // x\nc\n", " // x", ""), "let a = 1;\nc\n");
+        assert_eq!(updated("a\nb\nc\n", "b", "B"), "a\nB\nc\n");
     }
 
     #[test]

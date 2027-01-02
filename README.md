@@ -93,7 +93,7 @@ Local data paths:
 | --- | --- |
 | `Ctrl+K` | Open fuzzy Command Palette (actions, commands, profiles, themes, presets, files) |
 | `Ctrl+R` | Open Runner Switcher (Ollama / `llama.cpp`) |
-| `Ctrl+M` | Open fuzzy model picker |
+| `Ctrl+M` / `F2` | Open fuzzy model picker (`F2` for terminals that send `Ctrl+M` as `Enter`) |
 | `Ctrl+H` | Open SQLite thread history (search, pin `Ctrl+P`, tag `Ctrl+L`, fork `Ctrl+F`, filter `Ctrl+X`, bulk clean `Ctrl+B`, rename `Ctrl+R`, delete `Ctrl+D`, regen `Ctrl+G`) |
 | `Ctrl+Y` / `Alt+Y` | Code block picker (`wl-copy` or save without overwrite) / quick-copy latest |
 | `Ctrl+B` | Toggle collapsible workspace file tree sidebar (click files to attach/drop) |
@@ -103,7 +103,9 @@ Local data paths:
 | `Tab` | Accept `@file` / `@diff` fuzzy autocomplete in composer (or toggle focus if empty) |
 | `Ctrl+T` / `Ctrl+Shift+T` | Expand/collapse thinking drawer / toggle `think` flag |
 | `Enter` / `Alt+Enter` | Send message or run slash command / insert newline |
-| `PgUp` / `PgDn` / `End` / Wheel | Scroll chat history / jump to bottom and resume auto-follow |
+| Arrows / `Home` / `End` | Move the cursor in the prompt (`Ctrl`+`←`/`→` by word, `Ctrl+A`/`Ctrl+E` line start/end) |
+| `Ctrl+W` / `Ctrl+U` | Delete the previous word / to the start of the line |
+| `PgUp` / `PgDn` / `Ctrl+End` / Wheel | Scroll chat history / jump to bottom and resume auto-follow (`End` also works while the prompt is empty) |
 | `Esc` | Stop active stream/pull cleanly, close modal, or return focus |
 | `?` | Toggle Help overlay (when composer is empty) |
 | `Ctrl+C` / `Ctrl+Q` | Quit |
