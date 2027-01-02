@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod edits;
 mod history;
+mod input;
 mod runner;
 mod theme;
 mod ui;
@@ -14,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -27,12 +29,18 @@ use ratatui::Terminal;
 use crate::app::App;
 use crate::config::Config;
 
+/// crossterm never reports paste events on Windows consoles, so leave it off there.
+const BRACKETED_PASTE: bool = cfg!(not(windows));
+
 static KITTY_ENHANCED: AtomicBool = AtomicBool::new(false);
 
 fn restore_stdout(enhanced: bool) {
     let _ = disable_raw_mode();
     if enhanced {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    if BRACKETED_PASTE {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
     }
     let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, Show);
 }
@@ -52,6 +60,9 @@ impl TerminalGuard {
             execute!(stdout, EnterAlternateScreen)?;
             if mouse_enabled {
                 execute!(stdout, EnableMouseCapture)?;
+            }
+            if BRACKETED_PASTE {
+                execute!(stdout, EnableBracketedPaste)?;
             }
             enhanced = execute!(
                 stdout,
@@ -92,6 +103,9 @@ impl TerminalGuard {
             let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
         }
         let _ = disable_raw_mode();
+        if BRACKETED_PASTE {
+            let _ = execute!(self.terminal.backend_mut(), DisableBracketedPaste);
+        }
         let _ = execute!(
             self.terminal.backend_mut(),
             LeaveAlternateScreen,

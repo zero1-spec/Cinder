@@ -398,7 +398,7 @@ pub fn render_model_picker(
 
     let outer = Block::default()
         .title(Span::styled(
-            " Models (Ctrl+M) · Enter select · Esc close ",
+            " Models (Ctrl+M / F2) · Enter select · Esc close ",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -947,14 +947,16 @@ pub fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from(vec![key("Ctrl+J / Tab(empty)"), desc("Toggle focus between Composer and Chat pane")]),
         Line::from(vec![key("j/k · gg/G · d/u"), desc("Vim scroll when Chat pane is focused (i returns to composer)")]),
         Line::from(vec![key("Enter / Alt+Enter"), desc("Send prompt / insert newline")]),
+        Line::from(vec![key("Arrows · Home/End"), desc("Move in prompt (Ctrl+←/→ by word)")]),
+        Line::from(vec![key("Ctrl+W / Ctrl+U"), desc("Delete previous word / to start of line")]),
         Line::from(vec![key("Tab (@file)"), desc("Accept @file fuzzy autocomplete in composer")]),
         Line::from(vec![key("Ctrl+B"), desc("Toggle workspace sidebar (click row to attach/drop)")]),
         Line::from(vec![key("Ctrl+D"), desc("Open colored unified Diff Preview Modal (y/n/a/Esc)")]),
-        Line::from(vec![key("Ctrl+M"), desc("Open fuzzy model picker")]),
+        Line::from(vec![key("Ctrl+M / F2"), desc("Open fuzzy model picker")]),
         Line::from(vec![key("Ctrl+H"), desc("Thread history (search, load, rename, delete, regen)")]),
         Line::from(vec![key("Ctrl+Y / Alt+Y"), desc("Code block picker / quick-copy latest")]),
         Line::from(vec![key("Ctrl+T / Shift+T"), desc("Collapse drawer / toggle think flag")]),
-        Line::from(vec![key("PgUp/PgDn/End"), desc("Scroll history / resume auto-follow")]),
+        Line::from(vec![key("PgUp/PgDn/Ctrl+End"), desc("Scroll history / resume auto-follow")]),
         Line::from(vec![key("Esc"), desc("Stop stream/pull cleanly or close modal")]),
         Line::default(),
         Line::from(Span::styled(

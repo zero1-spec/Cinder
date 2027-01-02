@@ -52,7 +52,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         || matches!(app.mode, WorkMode::Edit);
 
     // Height must account for soft-wrapped visual rows, not just explicit '\n'.
-    let composer_h = composer_desired_height(&app.input, area.width);
+    let composer_h = composer_desired_height(&app.input, app.input.cursor(), area.width);
 
     let mut constraints = vec![Constraint::Length(1)];
     if show_remote_warn {
@@ -892,10 +892,23 @@ fn render_entry(
 struct ComposerLayout {
     /// Visual rows after wrapping. Explicit `\n` characters start a new row.
     rows: Vec<String>,
+    /// Byte range of the input shown on each row, excluding any `\n`.
+    spans: Vec<(usize, usize)>,
     /// Absolute row (0-based, across all wrapped rows) holding the caret.
     caret_row: usize,
     /// Display column (0-based) of the caret within [`Self::caret_row`].
     caret_col: usize,
+}
+
+/// Tabs are drawn as spaces because terminals give them no fixed width.
+const COMPOSER_TAB: &str = "    ";
+
+fn composer_char_width(ch: char) -> usize {
+    if ch == '\t' {
+        COMPOSER_TAB.len()
+    } else {
+        ch.width().unwrap_or(0)
+    }
 }
 
 impl ComposerLayout {
@@ -903,65 +916,117 @@ impl ComposerLayout {
     ///
     /// Wrapping is character based, which keeps the mapping between the input
     /// string and visual cells exact for multi-line text, wide CJK glyphs and
-    /// zero-width combining marks. The caret is a 1-cell marker appended after
-    /// the final character; when the last text row is already full the caret is
-    /// placed on its own row instead of overflowing the box.
-    fn new(input: &str, width: usize) -> Self {
+    /// zero-width combining marks. `cursor` is a byte offset into `input`. At the
+    /// end of the input the caret needs its own cell; when the last text row is
+    /// already full it is placed on its own row instead of overflowing the box.
+    fn new(input: &str, cursor: usize, width: usize) -> Self {
         let width = width.max(1);
         let mut rows: Vec<String> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
 
+        let mut start = 0usize;
         for explicit_line in input.split('\n') {
+            let line_start = start;
             let mut row = String::new();
             let mut row_width = 0usize;
-            for ch in explicit_line.chars() {
-                let ch_width = ch.width().unwrap_or(0);
+            for (idx, ch) in explicit_line.char_indices() {
+                let ch_width = composer_char_width(ch);
                 if row_width > 0 && row_width.saturating_add(ch_width) > width {
                     rows.push(std::mem::take(&mut row));
+                    spans.push((start, line_start + idx));
+                    start = line_start + idx;
                     row_width = 0;
                 }
-                row.push(ch);
+                if ch == '\t' {
+                    row.push_str(COMPOSER_TAB);
+                } else {
+                    row.push(ch);
+                }
                 row_width = row_width.saturating_add(ch_width);
             }
             // Pushing unconditionally preserves blank lines and a trailing
             // empty line produced by a final '\n'.
+            let line_end = line_start + explicit_line.len();
             rows.push(row);
+            spans.push((start, line_end));
+            start = line_end + 1;
         }
 
-        let last_row = rows.len().saturating_sub(1);
-        let last_width = rows[last_row].width();
-        let (caret_row, caret_col) = if last_width.saturating_add(1) <= width {
-            (last_row, last_width)
-        } else {
-            rows.push(String::new());
-            (last_row + 1, 0)
-        };
+        // At a soft wrap the caret belongs to the start of the following row.
+        let mut caret_row = spans.partition_point(|(s, _)| *s <= cursor).saturating_sub(1);
+        let mut caret_col: usize = input[spans[caret_row].0..cursor]
+            .chars()
+            .map(composer_char_width)
+            .sum();
+        if caret_col >= width {
+            if cursor == input.len() {
+                rows.push(String::new());
+                spans.push((cursor, cursor));
+                caret_row += 1;
+                caret_col = 0;
+            } else {
+                caret_col = width - 1;
+            }
+        }
 
         Self {
             rows,
+            spans,
             caret_row,
             caret_col,
         }
     }
 
+    /// Byte offset of the character nearest to `col` on `row`.
+    fn offset_at(&self, input: &str, row: usize, col: usize) -> usize {
+        let (start, end) = self.spans[row];
+        let soft_wrapped = self.spans.get(row + 1).is_some_and(|next| next.0 == end);
+        let mut offset = start;
+        let mut used = 0usize;
+        for ch in input[start..end].chars() {
+            let next = offset + ch.len_utf8();
+            used += composer_char_width(ch);
+            // The end of a soft-wrapped row is shown on the next row, so stop before it.
+            if used > col || (soft_wrapped && next == end) {
+                break;
+            }
+            offset = next;
+        }
+        offset
+    }
+
     /// Outer box height (including both borders) needed for every row.
     fn desired_height(&self) -> u16 {
-        (self.rows.len() as u16 + 2).clamp(COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT)
+        (self.rows.len().min(COMPOSER_MAX_HEIGHT as usize) as u16 + 2)
+            .clamp(COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT)
     }
 
     /// First absolute row shown in a viewport of `inner_height` text rows.
     ///
-    /// The composer is append-only and the caret always sits at the end, so the
-    /// viewport follows the bottom and only scrolls once content is taller than
-    /// the box.
+    /// Shows the bottom of the text unless the caret is further up.
     fn scroll_top(&self, inner_height: usize) -> usize {
-        self.rows.len().saturating_sub(inner_height.max(1))
+        self.rows.len().saturating_sub(inner_height.max(1)).min(self.caret_row)
     }
 }
 
 /// Height of the composer box for the current input and full frame width.
-fn composer_desired_height(input: &str, area_width: u16) -> u16 {
+fn composer_desired_height(input: &str, cursor: usize, area_width: u16) -> u16 {
     let inner_width = area_width.saturating_sub(2).max(1) as usize;
-    ComposerLayout::new(input, inner_width).desired_height()
+    ComposerLayout::new(input, cursor, inner_width).desired_height()
+}
+
+/// Cursor offset one visual row up or down, or the start/end of the text when
+/// there is no such row. `area_width` includes the composer's borders.
+pub fn composer_row_target(input: &str, cursor: usize, area_width: u16, up: bool) -> usize {
+    let layout = ComposerLayout::new(input, cursor, area_width.saturating_sub(2).max(1) as usize);
+    let (row, col) = (layout.caret_row, layout.caret_col);
+    if up {
+        row.checked_sub(1).map_or(0, |r| layout.offset_at(input, r, col))
+    } else if row + 1 < layout.rows.len() {
+        layout.offset_at(input, row + 1, col)
+    } else {
+        input.len()
+    }
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
@@ -998,7 +1063,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
 
     let cursor_active = matches!(app.focus, FocusPane::Composer)
         && matches!(app.modal, ActiveModal::None);
-    render_composer_body(frame, inner, &app.input, theme, cursor_active);
+    render_composer_body(frame, inner, &app.input, app.input.cursor(), theme, cursor_active);
 }
 
 /// Renders the composer text inside the block's inner rect and syncs the
@@ -1007,6 +1072,7 @@ fn render_composer_body(
     frame: &mut Frame,
     inner: Rect,
     input: &str,
+    cursor: usize,
     theme: &crate::theme::Theme,
     cursor_active: bool,
 ) {
@@ -1027,7 +1093,7 @@ fn render_composer_body(
         return;
     }
 
-    let layout = ComposerLayout::new(input, inner.width as usize);
+    let layout = ComposerLayout::new(input, cursor, inner.width as usize);
     let visible_rows = inner.height as usize;
     let scroll_top = layout.scroll_top(visible_rows);
     let window_end = (scroll_top + visible_rows).min(layout.rows.len());
@@ -1038,7 +1104,10 @@ fn render_composer_body(
             layout.rows[abs_row].clone(),
             Style::default().fg(theme.fg),
         )];
-        if abs_row == layout.caret_row {
+        // Mid-row the terminal cursor marks the spot; a marker would shift the text.
+        if abs_row == layout.caret_row && cursor == layout.spans[abs_row].1
+            && layout.rows[abs_row].width() < inner.width as usize
+        {
             spans.push(Span::styled("▏", Style::default().fg(theme.accent)));
         }
         lines.push(Line::from(spans));
@@ -1069,9 +1138,13 @@ mod composer_tests {
     use ratatui::backend::{Backend, TestBackend};
     use ratatui::Terminal;
 
+    fn end_layout(input: &str, width: usize) -> ComposerLayout {
+        ComposerLayout::new(input, input.len(), width)
+    }
+
     #[test]
     fn long_single_line_wraps_and_box_height_grows() {
-        let layout = ComposerLayout::new(&"a".repeat(50), 20);
+        let layout = end_layout(&"a".repeat(50), 20);
         assert_eq!(layout.rows.len(), 3);
         assert!(layout.rows.iter().all(|row| row.width() <= 20));
         assert_eq!(layout.rows, vec!["a".repeat(20), "a".repeat(20), "a".repeat(10)]);
@@ -1080,23 +1153,51 @@ mod composer_tests {
         assert_eq!(layout.desired_height(), 5);
 
         // Height is capped at 8 rows including borders.
-        let huge = ComposerLayout::new(&"x".repeat(500), 20);
+        let huge = end_layout(&"x".repeat(500), 20);
         assert_eq!(huge.desired_height(), COMPOSER_MAX_HEIGHT);
 
         // Empty input is a single row and keeps the minimum 3-line box.
-        let empty = ComposerLayout::new("", 20);
+        let empty = end_layout("", 20);
         assert_eq!(empty.rows, vec![String::new()]);
         assert_eq!((empty.caret_row, empty.caret_col), (0, 0));
         assert_eq!(empty.desired_height(), COMPOSER_MIN_HEIGHT);
     }
 
     #[test]
+    fn caret_can_sit_anywhere_in_wrapped_text() {
+        let caret = |input: &str, cursor: usize, width: usize| {
+            let l = ComposerLayout::new(input, cursor, width);
+            (l.caret_row, l.caret_col)
+        };
+        // "abcd" | "ef" | "你好" at width 4
+        let text = "abcdef\n你好";
+        assert_eq!(caret(text, 0, 4), (0, 0));
+        assert_eq!(caret(text, 4, 4), (1, 0));
+        assert_eq!(caret(text, 6, 4), (1, 2));
+        assert_eq!(caret(text, 10, 4), (2, 2));
+        assert_eq!(caret("\tx", 1, 10), (0, 4));
+
+        // Vertical moves keep the column and never skip or repeat a row.
+        let up = |cursor| composer_row_target(text, cursor, 6, true);
+        let down = |cursor| composer_row_target(text, cursor, 6, false);
+        assert_eq!((up(10), up(6), up(2)), (6, 2, 0));
+        assert_eq!((down(3), down(6), down(10)), (6, 10, text.len()));
+        assert_eq!(composer_row_target("abcdef", 6, 5, true), 3);
+
+        // Scrolls up to reveal a caret above the visible rows.
+        let tall = ComposerLayout::new(&"a\n".repeat(20), 4, 10);
+        assert_eq!(tall.scroll_top(6), 2);
+        // Very long pastes must not overflow the height calculation.
+        assert_eq!(composer_desired_height(&"\n".repeat(70_000), 0, 80), COMPOSER_MAX_HEIGHT);
+    }
+
+    #[test]
     fn explicit_newlines_and_trailing_blank_line_are_preserved() {
-        let layout = ComposerLayout::new("ab\ncd\n", 10);
+        let layout = end_layout("ab\ncd\n", 10);
         assert_eq!(layout.rows, vec!["ab", "cd", ""]);
         assert_eq!((layout.caret_row, layout.caret_col), (2, 0));
 
-        let multiline = ComposerLayout::new("one\ntwo", 10);
+        let multiline = end_layout("one\ntwo", 10);
         assert_eq!(multiline.rows, vec!["one", "two"]);
         assert_eq!((multiline.caret_row, multiline.caret_col), (1, 3));
     }
@@ -1104,13 +1205,13 @@ mod composer_tests {
     #[test]
     fn unicode_wide_glyphs_wrap_by_display_width() {
         // Each CJK glyph occupies 2 cells; width 5 fits two per row.
-        let layout = ComposerLayout::new("你好世界", 5);
+        let layout = end_layout("你好世界", 5);
         assert_eq!(layout.rows, vec!["你好", "世界"]);
         assert_eq!((layout.caret_row, layout.caret_col), (1, 4));
 
         // A completely full final row leaves no cell for the 1-cell caret,
         // so the caret moves onto its own row.
-        let full = ComposerLayout::new("你好", 4);
+        let full = end_layout("你好", 4);
         assert_eq!(full.rows, vec!["你好", ""]);
         assert_eq!((full.caret_row, full.caret_col), (1, 0));
     }
@@ -1118,14 +1219,14 @@ mod composer_tests {
     #[test]
     fn vertical_scroll_keeps_caret_visible_when_content_exceeds_box() {
         // 95 chars at width 10 -> 10 rows (9 full + 5), caret on last row.
-        let layout = ComposerLayout::new(&"a".repeat(95), 10);
+        let layout = end_layout(&"a".repeat(95), 10);
         assert_eq!(layout.rows.len(), 10);
         let scroll_top = layout.scroll_top(3);
         assert_eq!(scroll_top, 7);
         assert_eq!(layout.caret_row - scroll_top, 2);
 
         // A full last row adds a caret-only row; scrolling still reveals it.
-        let full = ComposerLayout::new(&"a".repeat(100), 10);
+        let full = end_layout(&"a".repeat(100), 10);
         assert_eq!(full.rows.len(), 11);
         let top = full.scroll_top(3);
         assert_eq!(top, 8);
@@ -1145,6 +1246,7 @@ mod composer_tests {
                     frame,
                     inner,
                     "abcdefghijklmnopqrstuvwxyz",
+                    26,
                     &theme,
                     true,
                 );
@@ -1171,7 +1273,7 @@ mod composer_tests {
         terminal
             .draw(|frame| {
                 let inner = Rect::new(1, 1, 10, 3);
-                render_composer_body(frame, inner, "ab\ncd", &theme, true);
+                render_composer_body(frame, inner, "ab\ncd", 5, &theme, true);
             })
             .unwrap();
 

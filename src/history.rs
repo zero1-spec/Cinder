@@ -5,6 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
+/// Marks the system message that `/compact` stores in place of older messages.
+pub const COMPACT_SUMMARY_PREFIX: &str = "[Compacted summary of ";
+
 #[derive(Debug, Clone)]
 pub struct ThreadSummary {
     pub id: i64,
@@ -190,15 +193,17 @@ impl HistoryStore {
             },
         )?;
 
+        // A compaction summary has a newer id than the messages kept after it, but it
+        // describes what came before them, so it is always loaded first.
         let mut stmt = self.conn.prepare(
             "SELECT id, role, content, thinking, model, thinking_elapsed_ms,
                     eval_count, eval_duration_ns, prompt_eval_count, prompt_eval_duration_ns
              FROM messages
              WHERE thread_id = ?1
-             ORDER BY id ASC",
+             ORDER BY (role = 'system' AND substr(content, 1, length(?2)) = ?2) DESC, id ASC",
         )?;
 
-        let rows = stmt.query_map(params![thread_id], |row| {
+        let rows = stmt.query_map(params![thread_id, COMPACT_SUMMARY_PREFIX], |row| {
             Ok(StoredMessage {
                 id: row.get(0)?,
                 role: row.get(1)?,
@@ -290,6 +295,22 @@ impl HistoryStore {
             params![message_id],
         )?;
         Ok(())
+    }
+
+    /// Atomically swap `old_ids` for a compaction summary, so a failure never loses history.
+    pub fn replace_with_summary(
+        &self,
+        thread_id: i64,
+        old_ids: &[i64],
+        summary: &StoredMessage,
+    ) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        for id in old_ids {
+            self.delete_message_by_id(*id)?;
+        }
+        let new_id = self.append_message(thread_id, summary)?;
+        tx.commit()?;
+        Ok(new_id)
     }
 
     pub fn rename_thread(&self, thread_id: i64, new_title: &str) -> Result<()> {
